@@ -1,4 +1,4 @@
-# qpeek — Quant Peek
+# qpeek - Quant Peek - Quant Data Explorer
 
 **qpeek** is a fast, strictly read-only, native Windows desktop data explorer built in Rust for quantitative research, market data inspection, and multi-gigabyte tabular datasets.
 
@@ -118,6 +118,15 @@ qpeek/
     ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
     └── qpeek-app/            # GPUI native desktop UI (Explorer, Tabs, Table, Chart, Schema)
 ```
+
+---
+
+## Acknowledgments
+
+- [DanielHauge/h5v](https://github.com/DanielHauge/h5v) — inspiration for static `hdf5-metno` and embedded HDF5 compression filter integration (with Zstandard filter registration following netCDF-C `H5Zzstd.c`).
+- [gpui-kit](https://github.com/longbridge/gpui-kit) / [GPUI](https://www.gpui.rs/) — GPU-accelerated native desktop UI framework.
+- [Apache Arrow / Parquet (`arrow-rs`)](https://github.com/apache/arrow-rs) & [hdf5-metno](https://github.com/metno/hdf5-rust) — Rust columnar and HDF5 ecosystem foundations.
+- [WonderTrader](https://github.com/wondertrader/wondertrader) — `.dsb` / `.dmb` binary market data format specification.
 
 ---
 
