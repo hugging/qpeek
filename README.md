@@ -2,7 +2,7 @@
 
 **qpeek** is a fast, strictly read-only, native Windows desktop data explorer built in Rust for quantitative research, market data inspection, and multi-gigabyte tabular datasets.
 
-It compiles into a **single standalone executable (~18.6 MiB)** with **zero external runtime dependencies** — no Python installation, no WebView2/Electron, and no external HDF5 DLLs required.
+It compiles into a **single standalone executable ** with **zero external runtime dependencies** — no Python installation, no WebView2/Electron, and no external HDF5 DLLs required.
 
 ---
 
