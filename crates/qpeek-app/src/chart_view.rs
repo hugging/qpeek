@@ -728,7 +728,7 @@ impl ChartView {
                     .items_center()
                     .gap_1p5()
                     .child({
-                        let btn = Button::new("chart-mode-line").xsmall().label("Line 折线");
+                        let btn = Button::new("chart-mode-line").xsmall().label("Line");
                         let btn = if self.mode == ChartMode::Line {
                             btn.primary()
                         } else {
@@ -744,9 +744,9 @@ impl ChartView {
                     })
                     .child({
                         let k_label = if self.ohlcv.auto_matched {
-                            "K-Line 蜡烛 (OHLC)"
+                            "K-Line (OHLC)"
                         } else {
-                            "K-Line 蜡烛"
+                            "K-Line"
                         };
                         let btn = Button::new("chart-mode-candle").xsmall().label(k_label);
                         let btn = if self.mode == ChartMode::Candlestick {
@@ -1294,11 +1294,11 @@ impl ChartView {
                 )
             }
             _ => match self.mode {
-                ChartMode::Line => "Hover chart to inspect exact points · Click Y chips above to compare 1~N columns".to_string(),
+                ChartMode::Line => "Hover chart to inspect exact points · Click Y above to compare 1~N columns".to_string(),
                 ChartMode::Candlestick => {
                     let scheme_str = match self.candle_scheme {
-                        CandleColorScheme::RedUpGreenDown => "红涨绿跌 (China)",
-                        CandleColorScheme::GreenUpRedDown => "绿涨红跌 (Intl)",
+                        CandleColorScheme::RedUpGreenDown => "Red Up / Green Down",
+                        CandleColorScheme::GreenUpRedDown => "Green Up / Red Down",
                     };
                     format!("Hover candlestick to inspect OHLCV · Scheme: {scheme_str}")
                 }

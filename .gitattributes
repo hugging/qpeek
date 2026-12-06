@@ -1,0 +1,8 @@
+# Normalize all text files to LF across Windows / Linux / macOS
+* text=auto eol=lf
+
+# Explicitly mark binary assets
+*.ico binary
+*.png binary
+*.jpg binary
+*.exe binary

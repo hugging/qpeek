@@ -635,7 +635,7 @@ impl QpeekWorkspaceView {
                         }
                     }
                     self.status_message = format!(
-                        "检测到 {} 个外部文件已更新 — 按 F5 / Ctrl+R 无锁热刷新",
+                        "{} external file(s) updated — press F5 / Ctrl+R for lock-free reload",
                         self.modified_files.len()
                     );
                 }
@@ -2074,7 +2074,7 @@ impl QpeekWorkspaceView {
                                 div()
                                     .flex()
                                     .justify_between()
-                                    .child(div().text_color(fg_muted).child("名称"))
+                                    .child(div().text_color(fg_muted).child("Name"))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::MEDIUM)
@@ -2086,7 +2086,7 @@ impl QpeekWorkspaceView {
                                 div()
                                     .flex()
                                     .justify_between()
-                                    .child(div().text_color(fg_muted).child("版本"))
+                                    .child(div().text_color(fg_muted).child("Version"))
                                     .child(
                                         div()
                                             .font_family(mono_font.clone())
@@ -2098,7 +2098,7 @@ impl QpeekWorkspaceView {
                                 div()
                                     .flex()
                                     .justify_between()
-                                    .child(div().text_color(fg_muted).child("作者"))
+                                    .child(div().text_color(fg_muted).child("Author"))
                                     .child(
                                         div()
                                             .font_family(mono_font.clone())

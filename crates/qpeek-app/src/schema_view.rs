@@ -20,7 +20,7 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Renders the `[Schema & Meta 结构与属性]` view for a loaded `DatasetMeta`.
+/// Renders the `[Schema & Meta]` view for a loaded `DatasetMeta`.
 pub fn render_schema_meta_view(
     meta: &DatasetMeta,
     timezone: DisplayTimezone,
