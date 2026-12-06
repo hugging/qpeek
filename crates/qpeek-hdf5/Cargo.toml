@@ -1,0 +1,20 @@
+[package]
+name = "qpeek-hdf5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+hdf5-metno.workspace = true
+hdf5-metno-sys.workspace = true
+qpeek-core.workspace = true
+zstd-sys.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+encoding_rs.workspace = true
+ndarray = "0.17"
+tempfile = "3.20"

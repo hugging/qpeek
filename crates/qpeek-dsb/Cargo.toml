@@ -1,0 +1,14 @@
+[package]
+name = "qpeek-dsb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+flate2.workspace = true
+qpeek-core.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

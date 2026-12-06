@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+rustflags = ["-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
+
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+CFLAGS = "/Gw /Gy"

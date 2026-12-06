@@ -1,0 +1,17 @@
+[package]
+name = "qpeek-pickle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+flate2.workspace = true
+qpeek-core.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3.20"

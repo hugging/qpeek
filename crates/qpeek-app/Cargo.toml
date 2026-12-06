@@ -1,0 +1,26 @@
+[package]
+name = "qpeek-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+default-run = "qpeek"
+build = "build.rs"
+
+[[bin]]
+name = "qpeek"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+qpeek-core.workspace = true
+qpeek-hdf5.workspace = true
+qpeek-parquet.workspace = true
+qpeek-pickle.workspace = true
+qpeek-csv.workspace = true
+qpeek-dsb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+embed-resource = "3.0"

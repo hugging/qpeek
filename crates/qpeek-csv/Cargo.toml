@@ -1,0 +1,16 @@
+[package]
+name = "qpeek-csv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+qpeek-core.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

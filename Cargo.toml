@@ -1,0 +1,123 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qpeek-core",
+    "crates/qpeek-hdf5",
+    "crates/qpeek-parquet",
+    "crates/qpeek-pickle",
+    "crates/qpeek-csv",
+    "crates/qpeek-dsb",
+    "crates/qpeek-app",
+]
+
+[workspace.package]
+version = "0.3.20261206"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["bwq"]
+
+[workspace.dependencies]
+qpeek-core = { path = "crates/qpeek-core" }
+qpeek-hdf5 = { path = "crates/qpeek-hdf5" }
+qpeek-parquet = { path = "crates/qpeek-parquet" }
+qpeek-pickle = { path = "crates/qpeek-pickle" }
+qpeek-csv = { path = "crates/qpeek-csv" }
+qpeek-dsb = { path = "crates/qpeek-dsb" }
+
+# GUI stack (zero WebView2 / wry runtime dependency)
+gpui-kit = { version = "0.12", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
+
+# Static HDF5 + compression filters (1:1 aligned with DanielHauge/h5v)
+hdf5-metno = { version = "0.15", features = [
+    "blosc-all",
+    "lzf",
+    "static",
+    "zlib",
+] }
+hdf5-metno-sys = { version = "0.12", features = ["static", "zlib"] }
+zstd-sys = { version = "2.0.16", default-features = false }
+
+# Pure-Rust Parquet + Arrow engine
+arrow-array = "58.3"
+arrow-ipc = { version = "58.3", default-features = false }
+arrow-schema = "58.3"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+parquet = { version = "58.3", default-features = false, features = [
+    "arrow",
+    "snap",
+    "flate2-rust_backened",
+    "zstd",
+    "lz4",
+] }
+zstd = { version = "0.13", default-features = false }
+
+# Core utilities
+crossbeam-channel = "0.5"
+encoding_rs = "0.8"
+memchr = "2.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+
+[profile.dev]
+# Keep line-level backtraces for our own crates while slashing debug artifact size
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip multi-GB DWARF/CodeView symbols for third-party dependencies (gpui/arrow/windows)
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# S3: Lock all data parsing, indexing, columnar, and compression hot paths to max speed (-O3)
+[profile.release.package.qpeek-core]
+opt-level = 3
+[profile.release.package.qpeek-csv]
+opt-level = 3
+[profile.release.package.qpeek-parquet]
+opt-level = 3
+[profile.release.package.qpeek-pickle]
+opt-level = 3
+[profile.release.package.qpeek-hdf5]
+opt-level = 3
+[profile.release.package.qpeek-dsb]
+opt-level = 3
+[profile.release.package.arrow-array]
+opt-level = 3
+[profile.release.package.arrow-buffer]
+opt-level = 3
+[profile.release.package.arrow-data]
+opt-level = 3
+[profile.release.package.arrow-ipc]
+opt-level = 3
+[profile.release.package.arrow-select]
+opt-level = 3
+[profile.release.package.parquet]
+opt-level = 3
+[profile.release.package.zstd]
+opt-level = 3
+[profile.release.package.zstd-safe]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.encoding_rs]
+opt-level = 3
+[profile.release.package.snap]
+opt-level = 3
+[profile.release.package.lz4_flex]
+opt-level = 3

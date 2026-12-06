@@ -1,0 +1,128 @@
+# qpeek — Quant Peek
+
+**qpeek** is a fast, strictly read-only, native Windows desktop data explorer built in Rust for quantitative research, market data inspection, and multi-gigabyte tabular datasets.
+
+It compiles into a **single standalone executable (~18.6 MiB)** with **zero external runtime dependencies** — no Python installation, no WebView2/Electron, and no external HDF5 DLLs required.
+
+---
+
+## Highlights
+
+- **Zero-Hold Handle (Lock-Free Read-Only)**
+  - Opens files strictly read-only with full Windows shared access (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) and `H5Pset_file_locking(..., false)` for HDF5.
+  - Immediately releases OS file handles after every metadata/page read (`0` held handles at idle), never blocking external Python/C++ pipelines from overwriting, appending, or renaming live data files (`WinError 32` / `WinError 1224` safe).
+  - Monitors file `(mtime, size)` via metadata stat and supports one-key lock-free hot reload (`F5` / `Ctrl+R`).
+- **Native GPU-Accelerated UI**
+  - Powered by `gpui` + `gpui-component` (`DirectX 12` / `DirectWrite`) with Dark & Light themes.
+  - Hybrid workspace Explorer (folders + files + internal HDF5/Pickle hierarchy), single-click Preview tab reuse & double-click Pinned tabs.
+- **Multi-Gigabyte & High-Width Friendly**
+  - Lazy disk-backed streaming for multi-GB uncompressed Pickle files (skips large NumPy byte payloads via `seek` and slices on demand) and uncompressed CSV/DSB/Parquet/HDF5 files.
+  - Deduplicated schema sharing for multi-thousand-table Pickle dictionaries, adaptive column-width `PageCache`, automatic background cache eviction on tab close, and constant-memory streaming MinMax/OHLCV chart aggregation.
+
+---
+
+## Supported Formats
+
+| Format | Extensions | Engine Highlights |
+| :--- | :--- | :--- |
+| **CSV / TXT** | `.csv`, `.tsv`, `.txt`, `.gz`, `.zst` | SIMD (`memchr`) sparse line index, auto-sniffed delimiters (`,`, `\t`, `\|`, `;`, whitespace, line), auto/manual encodings (`UTF-8`, `UTF-16 LE/BE`, `GB18030/GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `Win-1252`), incremental tail hot reload |
+| **Parquet** | `.parquet`, `.parq`, `.pq` | Pure-Rust Apache Arrow/Parquet reader (`uncompressed`, `snappy`, `zstd`, `gzip`, `lz4`), projected column/RowGroup lazy slicing, Pandas `Index`/`MultiIndex` frozen columns, Footer min/max/null stats |
+| **Pickle** | `.pkl`, `.pickle`, `.pk`, `.gz`, `.zst` | Pure-Rust Pickle Protocol `0–5` VM + NumPy `1.x/2.x` + Pandas `1.x–3.0` (`DataFrame`, `Series`, `BlockManager`, `MultiIndex`, `Categorical`, `ArrowExtensionArray`, nullable masks), lazy disk-backed NumPy blocks, safe read-only fallback for unknown Python classes |
+| **HDF5** | `.h5`, `.hdf5` | Statically linked `libhdf5 2.2.0` with built-in `zlib`, `blosc`, `lzf`, and `zstd` filters; supports 1D/2D matrices, 1D `Compound` Tick structs, and interactive 3D tensor axis slicing |
+| **WonderTrader DSB** | `.dsb`, `.dmb` (+ `.gz`/`.zst`) | Native binary decoder for WonderTrader K-Line (`WTSBarStruct`), 10-level Tick (`WTSTickStruct` with `DBL_MAX` cleaning), and L2 Order Queue / Order Detail / Transaction structs, streaming Zstd decompression + zero-RAM uncompressed seek |
+
+---
+
+## Interactive Views & Features
+
+- **Table View (`Ctrl+1`)**
+  - Bidirectional virtual scrolling with frozen `Index` / `timestamp` / `symbol` columns and compact auto-fitted column widths.
+  - **Smart vs. Raw Formatting**: Auto-detects Unix epoch (`10/13/16/19`-digit), calendar integers (`YYYYMMDD[HHMM[SS[mmm]]]`), intraday `HHMMSSmmm`, and WonderTrader minute-bar timestamps with `UTC+8` / `UTC` toggle; removes IEEE-754 mantissa noise in Smart mode and shows exact raw values in `Raw` mode.
+  - Rectangular cell/range selection and `Ctrl+C` TSV export for pasting directly into Excel or spreadsheets.
+- **Chart View (`Ctrl+2`)**
+  - **Multi-Series Line Chart**: Expandable, real-time filterable & scrollable `X` and `Y` multi-column pickers (designed for 300+ factor column tables).
+  - **Candlestick (K-Line) Chart**: Auto-detects `open / high / low / close / volume` columns with configurable `Red-Up / Green-Down` vs. `Green-Up / Red-Down` palettes.
+  - **Streaming MinMax Downsampling**: Automatically engages peak/valley-preserving downsampling above `5,000` rows in constant memory, plus custom `[Start .. End]` row slicing and live crosshair HUD.
+- **Schema & Meta View (`Ctrl+3`)**
+  - Displays dataset shape, storage/codec summary, file modification timestamp, column logical/raw types, inferred timestamp encodings, Parquet footer statistics, and HDF5/Pickle/DSB attributes.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+O` | Open Data File(s) |
+| `Ctrl+Shift+O` | Open Workspace Folder |
+| `Ctrl+P` | Quick Switcher (fuzzy search files & internal datasets) |
+| `Ctrl+G` | Go To Row Index or Timestamp (with binary search) |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between Table / Chart / Schema & Meta views |
+| `Ctrl+C` | Copy selected cell/range as TSV |
+| `Ctrl+W` | Close active tab (and release unused engine cache) |
+| `F5` / `Ctrl+R` | Lock-free Hot Reload |
+| `F1` | About `qpeek` |
+| `↑` / `↓` / `PageUp` / `PageDown` | Navigate table rows |
+
+---
+
+## Building from Source (Windows)
+
+### Prerequisites
+
+- **OS**: Windows 10 / 11 (`x86_64-pc-windows-msvc`)
+- **Rust**: Stable toolchain (`rustup`, Rust 1.85+) with `rust-lld`
+- **Build Tools**: Visual Studio Build Tools (C++ MSVC workload), Windows 10/11 SDK (including `fxc.exe`), `CMake`, and `Ninja`
+
+### Build & Test
+
+```powershell
+# Run all workspace unit tests
+cargo test --workspace
+
+# Build optimized standalone Release executable (~18.6 MiB)
+cargo build --release -p qpeek-app
+
+# Verify version and static HDF5 compression filters
+.\target\release\qpeek.exe --version
+.\target\release\qpeek.exe --check-runtime
+```
+
+### Command-Line Usage
+
+```powershell
+# Launch GUI directly with one or more files or folders
+qpeek.exe path\to\bars.parquet path\to\ticks.h5 path\to\workspace_dir
+
+# Print version / verify embedded engines & static HDF5 filters
+qpeek.exe --version
+qpeek.exe --check-runtime
+```
+
+---
+
+## Workspace Architecture
+
+```text
+qpeek/
+├── .cargo/config.toml        # rust-lld, /OPT:REF /OPT:ICF, and C /Gw /Gy flags
+├── .github/workflows/        # GitHub Actions CI & automated Windows release builds
+├── assets/                   # Application .ico and mip-matched .png icons
+├── Cargo.toml                # Workspace manifest & tiered Release/Dev profiles
+├── Cargo.lock                # Locked dependency snapshot for reproducible builds
+└── crates/
+    ├── qpeek-core/           # DataSource trait, Zero-Hold I/O, formatters, streaming downsamplers, worker
+    ├── qpeek-csv/            # SIMD-indexed CSV / TSV / TXT engine (CJK / UTF-8 / UTF-16)
+    ├── qpeek-parquet/        # Pure-Rust Parquet / Arrow engine
+    ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy / Pandas reconstructor
+    ├── qpeek-hdf5/           # Static libhdf5 engine (zlib + blosc + lzf + zstd)
+    ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
+    └── qpeek-app/            # GPUI native desktop UI (Explorer, Tabs, Table, Chart, Schema)
+```
+
+---
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+
+Copyright © 2026 **bwq**.

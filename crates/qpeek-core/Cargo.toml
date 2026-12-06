@@ -1,0 +1,15 @@
+[package]
+name = "qpeek-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+encoding_rs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3.20"

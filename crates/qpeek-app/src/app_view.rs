@@ -1,0 +1,2623 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::{Sizable as _, TitleBar};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use qpeek_core::{
+    CandleColorScheme, ChartSeriesRequest, CsvDelimiterChoice, CsvDialectOverride,
+    CsvEncodingChoice, DatasetAddress, FileFormat, FileStamp, FormatOptions, IoWorkerHandle,
+    TreeNode, TreeNodeKind, WorkerRequest, WorkerResponse,
+};
+use qpeek_hdf5::Hdf5RuntimeInfo;
+
+use crate::actions::{
+    CloseActiveTab, CloseOverlay, CopySelection, GoToRowOrTime, OpenFiles, OpenFolder, PageDown,
+    PageUp, QuickSwitcher, ReloadHot, RowDown, RowUp, ShowAbout, SwitchToChart, SwitchToSchema,
+    SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone, WORKSPACE_CONTEXT,
+};
+use crate::config::AppConfig;
+use crate::dataset_panel::{make_page_request_callback, DatasetTabPanel, WorkspaceViewTab};
+use crate::hybrid_tree::{
+    find_node, flatten_tree, openable_address_for_node, set_directory_children, set_file_children,
+    upsert_root_path, FlatTreeRow,
+};
+use crate::quick_nav::{
+    collect_searchable_items, filter_quick_items, find_primary_time_column, parse_jump_query,
+    JumpTarget, QuickSearchItem,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveOverlay {
+    None,
+    QuickSwitcher,
+    GoToRowOrTime,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveCsvMenu {
+    None,
+    Encoding,
+    Delimiter,
+}
+
+fn app_brand_icon_sm() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/qpeek_icon_40.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+fn app_brand_icon_md() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/qpeek_icon_96.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+fn app_brand_icon_lg() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/qpeek_icon_128.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+/// Canonical tab key ignoring transient 3D slice index so changing a 3D slice reuses the same tab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TabKey {
+    file_path: PathBuf,
+    internal_path: String,
+}
+
+impl From<&DatasetAddress> for TabKey {
+    fn from(addr: &DatasetAddress) -> Self {
+        Self {
+            file_path: addr.file_path.clone(),
+            internal_path: addr.internal_path.clone(),
+        }
+    }
+}
+
+pub struct QpeekWorkspaceView {
+    worker: Arc<IoWorkerHandle>,
+    hdf5_info: Result<Hdf5RuntimeInfo, String>,
+    config: AppConfig,
+    config_path: PathBuf,
+
+    // Left hybrid tree state
+    tree_roots: Vec<TreeNode>,
+    expanded_ids: HashSet<String>,
+    loading_ids: HashSet<String>,
+    selected_node_id: Option<String>,
+    sidebar_scroll_handle: ScrollHandle,
+
+    // Multi-tab workspace state (single-click preview reuse vs double-click pinned tabs)
+    tab_order: Vec<TabKey>,
+    tab_scroll_handle: ScrollHandle,
+    preview_panel: Option<Entity<DatasetTabPanel>>,
+    panels_by_key: HashMap<TabKey, Entity<DatasetTabPanel>>,
+    active_key: Option<TabKey>,
+
+    // FileStamp tracking for external modification alerts & F5 lock-free hot reload
+    tracked_stamps: HashMap<PathBuf, FileStamp>,
+    modified_files: HashSet<PathBuf>,
+
+    // Toolbar & formatting state
+    active_tab: WorkspaceViewTab,
+    format_opts: FormatOptions,
+    candle_scheme: CandleColorScheme,
+    dark_mode: bool,
+    status_message: String,
+
+    // Ctrl+P Quick Switcher, Ctrl+G Go-To, & Help -> About modal/menu state
+    active_overlay: ActiveOverlay,
+    help_menu_open: bool,
+    csv_menu: ActiveCsvMenu,
+    overlay_input: Entity<InputState>,
+    overlay_selected_idx: usize,
+
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+    _background_tasks: Vec<Task<()>>,
+}
+
+impl QpeekWorkspaceView {
+    pub fn new(
+        worker: IoWorkerHandle,
+        hdf5_info: Result<Hdf5RuntimeInfo, String>,
+        startup_paths: Vec<PathBuf>,
+        config: AppConfig,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let worker = Arc::new(worker);
+
+        // 1. Zero-CPU event pump waking GPUI immediately when the background I/O worker responds.
+        let worker_rx = worker.receiver().clone();
+        let bg_exec = cx.background_executor().clone();
+        let pump_task = cx.spawn(async move |view, cx| loop {
+            let rx_clone = worker_rx.clone();
+            let first = bg_exec.spawn(async move { rx_clone.recv().ok() }).await;
+            let Some(first_resp) = first else {
+                break;
+            };
+            let mut batch = vec![first_resp];
+            while let Ok(more) = worker_rx.try_recv() {
+                batch.push(more);
+            }
+            let alive = view.update(cx, |this, cx| {
+                for resp in batch {
+                    this.handle_worker_response(resp, cx);
+                }
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+        });
+
+        // 2. Lock-free FileStamp monitor (pure stat every 1.5s, 0 held handles)
+        let poll_exec = cx.background_executor().clone();
+        let stamp_task = cx.spawn(async move |view, cx| loop {
+            poll_exec.timer(Duration::from_millis(1500)).await;
+            let alive = view.update(cx, |this, _cx| {
+                if !this.tracked_stamps.is_empty() {
+                    let tracked: Vec<(PathBuf, FileStamp)> = this
+                        .tracked_stamps
+                        .iter()
+                        .map(|(p, s)| (p.clone(), *s))
+                        .collect();
+                    let req_id = this.worker.allocate_request_id();
+                    let _ = this.worker.send(WorkerRequest::CheckFileStamps {
+                        request_id: req_id,
+                        tracked,
+                    });
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        });
+
+        let focus_handle = cx.focus_handle();
+        let overlay_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
+        let overlay_sub = cx.subscribe_in(&overlay_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change => {
+                    this.overlay_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_active_overlay(window, cx);
+                }
+                _ => {}
+            }
+        });
+
+        let format_opts = FormatOptions {
+            raw_mode: config.raw_mode,
+            timezone: config.timezone,
+        };
+        let candle_scheme = config.candle_scheme;
+        let dark_mode = config.dark_mode;
+
+        let mut this = Self {
+            worker,
+            hdf5_info,
+            config,
+            config_path,
+            tree_roots: Vec::new(),
+            expanded_ids: HashSet::new(),
+            loading_ids: HashSet::new(),
+            selected_node_id: None,
+            sidebar_scroll_handle: ScrollHandle::new(),
+            tab_order: Vec::new(),
+            tab_scroll_handle: ScrollHandle::new(),
+            preview_panel: None,
+            panels_by_key: HashMap::new(),
+            active_key: None,
+            tracked_stamps: HashMap::new(),
+            modified_files: HashSet::new(),
+            active_tab: WorkspaceViewTab::Table,
+            format_opts,
+            candle_scheme,
+            dark_mode,
+            status_message: "Ready · Zero-Hold Handle (0 open file descriptors)".to_string(),
+            active_overlay: ActiveOverlay::None,
+            help_menu_open: false,
+            csv_menu: ActiveCsvMenu::None,
+            overlay_input,
+            overlay_selected_idx: 0,
+            focus_handle,
+            _subscriptions: vec![overlay_sub],
+            _background_tasks: vec![pump_task, stamp_task],
+        };
+
+        if !startup_paths.is_empty() {
+            this.ingest_paths(startup_paths, window, cx);
+        }
+
+        this
+    }
+
+    fn select_tab_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.csv_menu = ActiveCsvMenu::None;
+        if let Some(key) = self.tab_order.get(index).cloned() {
+            if let Some(panel) = self.panels_by_key.get(&key) {
+                self.active_tab = panel.read(cx).active_view();
+                self.active_key = Some(key);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_active_csv_override(&mut self, next: CsvDialectOverride, cx: &mut Context<Self>) {
+        self.csv_menu = ActiveCsvMenu::None;
+        let Some(panel) = self.active_panel() else {
+            return;
+        };
+        if panel.read(cx).address().format != FileFormat::Csv {
+            return;
+        }
+        let updated_addr = panel.update(cx, |p, cx| p.set_csv_override(next, cx));
+        self.status_message = format!(
+            "Re-parsing '{}' (enc={}, sep={})...",
+            updated_addr.display_title(),
+            next.encoding.short_label(),
+            next.delimiter.short_label(),
+        );
+        self.dispatch_load_meta(updated_addr);
+        cx.notify();
+    }
+
+    /// Unified entry point for CLI arguments, native file/folder dialogs, and drag-and-drop.
+    pub fn ingest_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut first_openable: Option<DatasetAddress> = None;
+
+        for path in paths {
+            let Some(node_id) = upsert_root_path(&mut self.tree_roots, path.clone()) else {
+                self.status_message = format!("Skipped unsupported path: '{}'", path.display());
+                continue;
+            };
+
+            self.expanded_ids.insert(node_id.clone());
+            self.loading_ids.insert(node_id.clone());
+
+            let req_id = self.worker.allocate_request_id();
+            if path.is_dir() {
+                let _ = self.worker.send(WorkerRequest::ScanDirectory {
+                    request_id: req_id,
+                    dir: path.clone(),
+                });
+                self.status_message = format!("Scanning workspace '{}'...", path.display());
+            } else if path.is_file() {
+                let _ = self.worker.send(WorkerRequest::InspectFile {
+                    request_id: req_id,
+                    path: path.clone(),
+                });
+                if first_openable.is_none() {
+                    if let Some(node) = find_node(&self.tree_roots, &node_id) {
+                        first_openable = openable_address_for_node(&node.kind);
+                    }
+                }
+                self.status_message = format!("Inspecting '{}'...", path.display());
+            }
+        }
+
+        if let Some(addr) = first_openable {
+            self.open_dataset_tab(addr, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_file_dialog(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt_msg = if directories {
+            "Open Quant Workspace Folder"
+        } else {
+            "Open Data File (.csv, .tsv, .txt, .parquet, .parq, .pq, .pkl, .pickle, .pk, .h5, .hdf5, .dsb)"
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: !directories,
+            prompt: Some(prompt_msg.into()),
+        });
+
+        let window_handle = window.window_handle();
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.ingest_paths(paths, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_tree_node_expand(&mut self, row: &FlatTreeRow, cx: &mut Context<Self>) {
+        if !row.expandable {
+            return;
+        }
+        if self.expanded_ids.contains(&row.id) {
+            self.expanded_ids.remove(&row.id);
+            cx.notify();
+            return;
+        }
+
+        self.expanded_ids.insert(row.id.clone());
+        let needs_load = find_node(&self.tree_roots, &row.id)
+            .is_some_and(|node| node.children.is_none());
+
+        if needs_load {
+            self.loading_ids.insert(row.id.clone());
+            let req_id = self.worker.allocate_request_id();
+            match &row.kind {
+                TreeNodeKind::Directory { path } => {
+                    let _ = self.worker.send(WorkerRequest::ScanDirectory {
+                        request_id: req_id,
+                        dir: path.clone(),
+                    });
+                }
+                TreeNodeKind::File { path, .. } => {
+                    let _ = self.worker.send(WorkerRequest::InspectFile {
+                        request_id: req_id,
+                        path: path.clone(),
+                    });
+                }
+                _ => {
+                    self.loading_ids.remove(&row.id);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_tree_row_click(
+        &mut self,
+        row: &FlatTreeRow,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_node_id = Some(row.id.clone());
+
+        if let Some(addr) = openable_address_for_node(&row.kind) {
+            let is_pin = click_count >= 2;
+            self.open_dataset_tab(addr, !is_pin, window, cx);
+            // Also expand file node if collapsed so user sees internal table shape
+            if matches!(row.kind, TreeNodeKind::File { .. }) && !self.expanded_ids.contains(&row.id)
+            {
+                self.toggle_tree_node_expand(row, cx);
+            }
+        } else if row.expandable {
+            self.toggle_tree_node_expand(row, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens `address` in the workspace `TabBar`:
+    /// - `is_preview == true` (single-click): reuses existing preview tab or opens a preview tab.
+    /// - `is_preview == false` (double-click): pins existing preview tab or opens a new pinned tab.
+    pub fn open_dataset_tab(
+        &mut self,
+        address: DatasetAddress,
+        is_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TabKey::from(&address);
+
+        // 1. Already open in an existing tab?
+        if let Some(existing) = self.panels_by_key.get(&key).cloned() {
+            if !is_preview {
+                existing.update(cx, |panel, cx| panel.pin(cx));
+                if self
+                    .preview_panel
+                    .as_ref()
+                    .is_some_and(|p| p.entity_id() == existing.entity_id())
+                {
+                    self.preview_panel = None;
+                }
+            }
+            self.active_key = Some(key);
+            self.active_tab = existing.read(cx).active_view();
+            cx.notify();
+            return;
+        }
+
+        // 2. Single-click preview mode: reuse existing preview tab if still open
+        if is_preview {
+            if let Some(prev) = self.preview_panel.clone() {
+                let old_key = TabKey::from(prev.read(cx).address());
+                if self.panels_by_key.remove(&old_key).is_some() {
+                    if let Some(slot) = self.tab_order.iter_mut().find(|k| **k == old_key) {
+                        *slot = key.clone();
+                    } else {
+                        self.tab_order.push(key.clone());
+                    }
+                    prev.update(cx, |panel, cx| {
+                        panel.switch_dataset(address.clone(), true, cx);
+                    });
+                    self.panels_by_key.insert(key.clone(), prev.clone());
+                    // M1: If the previously previewed file is no longer referenced by any open tab,
+                    // silently evict its background engine cache to reclaim RAM immediately.
+                    if old_key.file_path != key.file_path {
+                        self.evict_file_cache_if_unused(&old_key.file_path);
+                    }
+                    self.active_key = Some(key);
+                    self.active_tab = prev.read(cx).active_view();
+                    self.dispatch_load_meta(address);
+                    cx.notify();
+                    return;
+                } else {
+                    self.preview_panel = None;
+                }
+            }
+        }
+
+        // 3. Create a fresh `DatasetTabPanel` and append to the workspace `TabBar`
+        let worker_for_page = self.worker.clone();
+        let on_request_page = make_page_request_callback(move |slice| {
+            let req_id = worker_for_page.allocate_request_id();
+            let _ = worker_for_page.send(WorkerRequest::LoadTableSlice { request_id: req_id, slice });
+        });
+
+        let worker_for_chart = self.worker.clone();
+        let on_request_chart = Rc::new(move |chart: ChartSeriesRequest| {
+            let req_id = worker_for_chart.allocate_request_id();
+            let _ = worker_for_chart.send(WorkerRequest::LoadChartSeries {
+                request_id: req_id,
+                chart,
+            });
+        });
+
+        let worker_for_3d = self.worker.clone();
+        let on_slice_3d_changed = Rc::new(move |next_addr: DatasetAddress| {
+            let req_id = worker_for_3d.allocate_request_id();
+            let _ = worker_for_3d.send(WorkerRequest::LoadDatasetMeta {
+                request_id: req_id,
+                address: next_addr,
+            });
+        });
+
+        let format_opts = self.format_opts;
+        let candle_scheme = self.candle_scheme;
+        let panel = cx.new(|cx| {
+            DatasetTabPanel::new(
+                address.clone(),
+                is_preview,
+                format_opts,
+                candle_scheme,
+                on_request_page,
+                on_request_chart,
+                on_slice_3d_changed,
+                window,
+                cx,
+            )
+        });
+
+        if is_preview {
+            self.preview_panel = Some(panel.clone());
+        }
+        self.tab_order.push(key.clone());
+        self.panels_by_key.insert(key.clone(), panel);
+        self.active_key = Some(key);
+        self.active_tab = WorkspaceViewTab::Table;
+        self.dispatch_load_meta(address);
+        cx.notify();
+    }
+
+    fn dispatch_load_meta(&self, address: DatasetAddress) {
+        let req_id = self.worker.allocate_request_id();
+        let _ = self.worker.send(WorkerRequest::LoadDatasetMeta {
+            request_id: req_id,
+            address,
+        });
+    }
+
+    fn handle_worker_response(&mut self, resp: WorkerResponse, cx: &mut Context<Self>) {
+        match resp {
+            WorkerResponse::DirectoryScanned { dir, result, .. } => {
+                let dir_id = format!("dir:{}", dir.display());
+                self.loading_ids.remove(&dir_id);
+                match result {
+                    Ok(children) => {
+                        let count = children.len();
+                        set_directory_children(&mut self.tree_roots, &dir, children);
+                        self.status_message = format!(
+                            "Loaded {count} items from '{}' (0 handles held)",
+                            dir.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Scan error: {err}");
+                    }
+                }
+            }
+
+            WorkerResponse::FileInspected { path, result, .. } => {
+                let file_id = format!("file:{}", path.display());
+                self.loading_ids.remove(&file_id);
+                match result {
+                    Ok((stamp, children)) => {
+                        self.tracked_stamps.insert(path.clone(), stamp);
+                        self.modified_files.remove(&path);
+                        let count = children.len();
+                        set_file_children(&mut self.tree_roots, &path, children);
+                        self.status_message = format!(
+                            "Inspected '{}' ({count} node(s), handle released)",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Inspect error: {err}");
+                    }
+                }
+            }
+
+            WorkerResponse::DatasetMetaLoaded {
+                address, result, ..
+            } => {
+                let key = TabKey::from(&address);
+                if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    match result {
+                        Ok(meta) => {
+                            self.tracked_stamps
+                                .insert(address.file_path.clone(), meta.file_stamp);
+                            self.modified_files.remove(&address.file_path);
+                            self.status_message = format!(
+                                "Loaded '{}' · {} rows × {} cols (0 handles held)",
+                                address.display_title(),
+                                meta.row_count,
+                                meta.col_count
+                            );
+                            panel.update(cx, |p, cx| p.apply_meta(meta, cx));
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Load error: {err}");
+                            panel.update(cx, |p, cx| p.apply_error(err, cx));
+                        }
+                    }
+                }
+            }
+
+            WorkerResponse::TableSliceLoaded {
+                address, result, ..
+            } => {
+                let key = TabKey::from(&address);
+                if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    match result {
+                        Ok(slice) => {
+                            self.tracked_stamps
+                                .insert(address.file_path.clone(), slice.file_stamp);
+                            panel.update(cx, |p, cx| p.ingest_slice(slice, cx));
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Slice read error: {err}");
+                        }
+                    }
+                }
+            }
+
+            WorkerResponse::FileStampsChecked { changed_files, .. } => {
+                if !changed_files.is_empty() {
+                    for (path, _new_stamp) in &changed_files {
+                        self.modified_files.insert(path.clone());
+                    }
+                    for (key, panel) in &self.panels_by_key {
+                        if self.modified_files.contains(&key.file_path) {
+                            panel.update(cx, |p, cx| p.set_externally_modified(true, cx));
+                        }
+                    }
+                    self.status_message = format!(
+                        "检测到 {} 个外部文件已更新 — 按 F5 / Ctrl+R 无锁热刷新",
+                        self.modified_files.len()
+                    );
+                }
+            }
+
+            WorkerResponse::CacheInvalidated { .. } => {
+                // Re-fetch active dataset & any modified files cleanly
+                let panels: Vec<Entity<DatasetTabPanel>> =
+                    self.panels_by_key.values().cloned().collect();
+                for panel in panels {
+                    let addr = panel.read(cx).address().clone();
+                    panel.update(cx, |p, cx| p.prepare_hot_reload(cx));
+                    self.dispatch_load_meta(addr);
+                }
+                let reload_files: Vec<PathBuf> = self.modified_files.drain().collect();
+                for path in reload_files {
+                    let req_id = self.worker.allocate_request_id();
+                    let _ = self.worker.send(WorkerRequest::InspectFile {
+                        request_id: req_id,
+                        path,
+                    });
+                }
+                self.status_message = "Hot reload triggered · 0 handles held".to_string();
+            }
+
+            WorkerResponse::ChartSeriesLoaded {
+                address, result, ..
+            } => {
+                let key = TabKey::from(&address);
+                if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    if let Ok(ref chart_res) = result {
+                        let summary = match chart_res {
+                            qpeek_core::ChartDataResult::Lines {
+                                total_rows_scanned,
+                                downsampled,
+                                series,
+                                ..
+                            } => format!(
+                                "Chart ready · {} series · {} rows{}",
+                                series.len(),
+                                total_rows_scanned,
+                                if *downsampled { " (MinMax)" } else { "" }
+                            ),
+                            qpeek_core::ChartDataResult::Candles {
+                                total_rows_scanned,
+                                downsampled,
+                                bars,
+                                ..
+                            } => format!(
+                                "K-Line ready · {} bars from {} rows{}",
+                                bars.len(),
+                                total_rows_scanned,
+                                if *downsampled { " (MinMax OHLC)" } else { "" }
+                            ),
+                        };
+                        self.status_message = summary;
+                    }
+                    panel.update(cx, |p, cx| p.ingest_chart_result(result, cx));
+                }
+            }
+
+            WorkerResponse::RowTimeFound {
+                address,
+                query,
+                result,
+                ..
+            } => {
+                let key = TabKey::from(&address);
+                match result {
+                    Ok(Some(row)) => {
+                        if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                            panel.update(cx, |p, cx| p.jump_to_row(row, cx));
+                            self.active_tab = WorkspaceViewTab::Table;
+                        }
+                        self.status_message =
+                            format!("Jumped to row #{row} matching timestamp '{query}'");
+                    }
+                    Ok(None) => {
+                        self.status_message =
+                            format!("No row matching '{query}' found in timestamp column");
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Jump search error: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_panel(&self) -> Option<Entity<DatasetTabPanel>> {
+        self.active_key
+            .as_ref()
+            .and_then(|key| self.panels_by_key.get(key).cloned())
+    }
+
+    fn set_active_view_tab(&mut self, tab: WorkspaceViewTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        if let Some(panel) = self.active_panel() {
+            panel.update(cx, |p, cx| p.set_active_view(tab, cx));
+        }
+        cx.notify();
+    }
+
+    fn persist_config(&mut self) {
+        self.config.dark_mode = self.dark_mode;
+        self.config.timezone = self.format_opts.timezone;
+        self.config.raw_mode = self.format_opts.raw_mode;
+        self.config.candle_scheme = self.candle_scheme;
+        let _ = self.config.save_to(&self.config_path);
+    }
+
+    fn evict_file_cache_if_unused(&self, file_path: &std::path::Path) {
+        let still_open = self
+            .panels_by_key
+            .keys()
+            .any(|k| k.file_path == file_path);
+        if !still_open {
+            let req_id = self.worker.allocate_request_id();
+            let _ = self.worker.send(WorkerRequest::EvictCache {
+                request_id: req_id,
+                path: Some(file_path.to_path_buf()),
+            });
+        }
+    }
+
+    fn close_tab_by_key(&mut self, key: &TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.panels_by_key.remove(key) else {
+            return;
+        };
+        let removed_pos = self.tab_order.iter().position(|k| k == key);
+        if let Some(pos) = removed_pos {
+            self.tab_order.remove(pos);
+        }
+        if self
+            .preview_panel
+            .as_ref()
+            .is_some_and(|p| p.entity_id() == panel.entity_id())
+        {
+            self.preview_panel = None;
+        }
+        // M1: Release background engine caches (Pickle/DSB/CSV) once no open tab references this file.
+        self.evict_file_cache_if_unused(&key.file_path);
+        // Move focus back to the workspace before tearing down the panel so any focused
+        // child view (e.g. ChartView InputState or DataTable) releases focus cleanly.
+        self.focus_handle.focus(window, cx);
+
+        if self.tab_order.is_empty() {
+            self.active_key = None;
+            self.active_tab = WorkspaceViewTab::Table;
+        } else if self.active_key.as_ref() == Some(key) {
+            let next_ix = removed_pos.unwrap_or(0).min(self.tab_order.len() - 1);
+            let next_key = self.tab_order[next_ix].clone();
+            if let Some(next_panel) = self.panels_by_key.get(&next_key) {
+                self.active_tab = next_panel.read(cx).active_view();
+            }
+            self.active_key = Some(next_key);
+        }
+        self.status_message = "Closed tab · cache released · 0 handles held".to_string();
+        cx.notify();
+    }
+
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.active_key.clone() {
+            self.close_tab_by_key(&key, window, cx);
+        }
+    }
+
+    fn remove_tree_root(&mut self, root_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.tree_roots.iter().position(|n| n.id == root_id) else {
+            return;
+        };
+        let removed = self.tree_roots.remove(pos);
+        self.expanded_ids.remove(&removed.id);
+        self.loading_ids.remove(&removed.id);
+        if self.selected_node_id.as_deref() == Some(removed.id.as_str()) {
+            self.selected_node_id = None;
+        }
+
+        let (root_path, is_dir) = match &removed.kind {
+            TreeNodeKind::Directory { path } => (Some(path.clone()), true),
+            TreeNodeKind::File { path, .. } => (Some(path.clone()), false),
+            _ => (None, false),
+        };
+
+        if let Some(path) = root_path {
+            let matching_keys: Vec<TabKey> = self
+                .panels_by_key
+                .keys()
+                .filter(|k| {
+                    if is_dir {
+                        k.file_path.starts_with(&path)
+                    } else {
+                        k.file_path == path
+                    }
+                })
+                .cloned()
+                .collect();
+            for key in matching_keys {
+                self.close_tab_by_key(&key, window, cx);
+            }
+
+            self.tracked_stamps.retain(|p, _| {
+                if is_dir {
+                    !p.starts_with(&path)
+                } else {
+                    p != &path
+                }
+            });
+            self.modified_files.retain(|p| {
+                if is_dir {
+                    !p.starts_with(&path)
+                } else {
+                    p != &path
+                }
+            });
+            let req_id = self.worker.allocate_request_id();
+            let _ = self.worker.send(WorkerRequest::EvictCache {
+                request_id: req_id,
+                path: if is_dir { None } else { Some(path) },
+            });
+        }
+        self.status_message = format!("Closed '{}' · 0 handles held", removed.name);
+        cx.notify();
+    }
+
+    fn clear_all_roots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.tree_roots.clear();
+        self.expanded_ids.clear();
+        self.loading_ids.clear();
+        self.selected_node_id = None;
+        self.tab_order.clear();
+        self.panels_by_key.clear();
+        self.preview_panel = None;
+        self.active_key = None;
+        self.active_tab = WorkspaceViewTab::Table;
+        self.tracked_stamps.clear();
+        self.modified_files.clear();
+        let req_id = self.worker.allocate_request_id();
+        let _ = self.worker.send(WorkerRequest::EvictCache {
+            request_id: req_id,
+            path: None,
+        });
+        self.status_message = "Cleared workspace · 0 handles held".to_string();
+        cx.notify();
+    }
+
+    fn broadcast_format_opts(&mut self, cx: &mut Context<Self>) {
+        self.persist_config();
+        let opts = self.format_opts;
+        for panel in self.panels_by_key.values() {
+            panel.update(cx, |p, cx| p.set_format_opts(opts, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_candle_scheme(&mut self, cx: &mut Context<Self>) {
+        self.candle_scheme = match self.candle_scheme {
+            CandleColorScheme::RedUpGreenDown => CandleColorScheme::GreenUpRedDown,
+            CandleColorScheme::GreenUpRedDown => CandleColorScheme::RedUpGreenDown,
+        };
+        self.persist_config();
+        let scheme = self.candle_scheme;
+        for panel in self.panels_by_key.values() {
+            panel.update(cx, |p, cx| p.set_candle_scheme(scheme, cx));
+        }
+        cx.notify();
+    }
+
+    fn open_overlay(&mut self, overlay: ActiveOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if overlay == ActiveOverlay::GoToRowOrTime && self.active_panel().is_none() {
+            self.status_message = "Open a dataset first before pressing Ctrl+G".to_string();
+            cx.notify();
+            return;
+        }
+        self.help_menu_open = false;
+        self.csv_menu = ActiveCsvMenu::None;
+        self.active_overlay = overlay;
+        self.overlay_selected_idx = 0;
+        if matches!(overlay, ActiveOverlay::QuickSwitcher | ActiveOverlay::GoToRowOrTime) {
+            self.overlay_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+                inp.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_menu = self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
+        self.help_menu_open = false;
+        self.csv_menu = ActiveCsvMenu::None;
+        if self.active_overlay != ActiveOverlay::None || had_menu {
+            self.active_overlay = ActiveOverlay::None;
+            self.overlay_selected_idx = 0;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn quick_switcher_matches(&self, cx: &App) -> Vec<QuickSearchItem> {
+        let open_addrs: Vec<DatasetAddress> = self
+            .panels_by_key
+            .values()
+            .map(|p| p.read(cx).address().clone())
+            .collect();
+        let all = collect_searchable_items(&self.tree_roots, &open_addrs);
+        let query = self.overlay_input.read(cx).value();
+        filter_quick_items(&all, &query, 18)
+    }
+
+    fn select_quick_item(
+        &mut self,
+        item: QuickSearchItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        // For unexpanded HDF5 files, expand the file node in tree so datasets appear
+        let is_unexpanded_h5_root = item.address.format == qpeek_core::FileFormat::Hdf5
+            && (item.address.internal_path.is_empty() || item.address.internal_path == "/");
+        if is_unexpanded_h5_root {
+            let file_id = format!("file:{}", item.address.file_path.display());
+            self.expanded_ids.insert(file_id.clone());
+            self.selected_node_id = Some(file_id.clone());
+            self.loading_ids.insert(file_id);
+            let req_id = self.worker.allocate_request_id();
+            let _ = self.worker.send(WorkerRequest::InspectFile {
+                request_id: req_id,
+                path: item.address.file_path.clone(),
+            });
+            self.status_message =
+                format!("Inspecting HDF5 '{}'...", item.address.file_path.display());
+            cx.notify();
+            return;
+        }
+        self.open_dataset_tab(item.address, false, window, cx);
+    }
+
+    fn confirm_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_overlay {
+            ActiveOverlay::None => {}
+            ActiveOverlay::About => {
+                self.close_overlay(window, cx);
+            }
+            ActiveOverlay::QuickSwitcher => {
+                let matches = self.quick_switcher_matches(cx);
+                if let Some(item) = matches
+                    .get(self.overlay_selected_idx)
+                    .or_else(|| matches.first())
+                    .cloned()
+                {
+                    self.select_quick_item(item, window, cx);
+                } else {
+                    self.close_overlay(window, cx);
+                }
+            }
+            ActiveOverlay::GoToRowOrTime => {
+                let query = self.overlay_input.read(cx).value().to_string();
+                let Some(panel) = self.active_panel() else {
+                    self.close_overlay(window, cx);
+                    return;
+                };
+                let Some(meta) = panel.read(cx).meta().cloned() else {
+                    self.status_message = "Dataset metadata is still loading...".to_string();
+                    self.close_overlay(window, cx);
+                    return;
+                };
+                let time_col = find_primary_time_column(&meta);
+                let target = parse_jump_query(&query, meta.row_count, time_col.is_some());
+                self.close_overlay(window, cx);
+
+                match target {
+                    Some(JumpTarget::Row(row)) => {
+                        panel.update(cx, |p, cx| p.jump_to_row(row, cx));
+                        self.active_tab = WorkspaceViewTab::Table;
+                        self.status_message =
+                            format!("Jumped to row #{row} / {}", meta.row_count.saturating_sub(1));
+                    }
+                    Some(JumpTarget::TimeQuery(q)) => {
+                        if let Some((col_idx, col_schema)) = time_col {
+                            let req_id = self.worker.allocate_request_id();
+                            let _ = self.worker.send(WorkerRequest::FindRowByTime {
+                                request_id: req_id,
+                                address: meta.address.clone(),
+                                time_col_idx: col_idx,
+                                col_schema,
+                                total_rows: meta.row_count,
+                                query: q.clone(),
+                                format_opts: self.format_opts,
+                            });
+                            self.status_message = format!("Searching timestamp '{q}'...");
+                        } else {
+                            self.status_message =
+                                "No timestamp column detected; enter a numeric row index".to_string();
+                        }
+                    }
+                    None => {}
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn trigger_hot_reload(&mut self, cx: &mut Context<Self>) {
+        let req_id = self.worker.allocate_request_id();
+        let _ = self.worker.send(WorkerRequest::EvictCache {
+            request_id: req_id,
+            path: None,
+        });
+        self.status_message = "Refreshing cache (Zero-Hold Handle)...".to_string();
+        cx.notify();
+    }
+
+    fn trigger_copy_tsv(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_panel() {
+            if let Some((tsv, msg)) = panel.read(cx).export_selection_tsv(cx) {
+                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                self.status_message = msg;
+                cx.notify();
+                return;
+            }
+        }
+        self.status_message = "Select a cell, row, or Shift+Click range before pressing Ctrl+C"
+            .to_string();
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dark_mode = !self.dark_mode;
+        self.persist_config();
+        let next_mode = if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        Theme::change(next_mode, Some(window), cx);
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab;
+        let raw_mode = self.format_opts.raw_mode;
+        let tz = self.format_opts.timezone;
+        let candle_scheme = self.candle_scheme;
+        let dark_mode = self.dark_mode;
+        let has_updates = !self.modified_files.is_empty();
+
+        TitleBar::new()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(img(app_brand_icon_sm()).w(px(20.0)).h(px(20.0)).flex_shrink_0())
+                    .child(
+                        Button::new("open-files-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Open File")
+                            .tooltip("Open Data File (Ctrl+O)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_file_dialog(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-folder-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Open Folder")
+                            .tooltip("Open Workspace Folder (Ctrl+Shift+O)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_file_dialog(true, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("quick-switcher-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Search")
+                            .tooltip("Quick Search (Ctrl+P)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_overlay(ActiveOverlay::QuickSwitcher, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("goto-row-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Go To")
+                            .tooltip("Jump to Row / Time (Ctrl+G)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_overlay(ActiveOverlay::GoToRowOrTime, window, cx);
+                            })),
+                    )
+                    .child({
+                        let btn = Button::new("help-menu-btn")
+                            .xsmall()
+                            .label(if self.help_menu_open { "Help ▴" } else { "Help ▾" });
+                        let btn = if self.help_menu_open {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.csv_menu = ActiveCsvMenu::None;
+                            this.help_menu_open = !this.help_menu_open;
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .mr_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(
+                        [
+                            WorkspaceViewTab::Table,
+                            WorkspaceViewTab::Chart,
+                            WorkspaceViewTab::SchemaMeta,
+                        ]
+                        .into_iter()
+                        .map(|tab| {
+                            let is_selected = active_tab == tab;
+                            let id = match tab {
+                                WorkspaceViewTab::Table => "tab-table",
+                                WorkspaceViewTab::Chart => "tab-chart",
+                                WorkspaceViewTab::SchemaMeta => "tab-schema",
+                            };
+                            let btn = Button::new(id).xsmall().label(tab.label());
+                            let btn = if is_selected {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_active_view_tab(tab, cx);
+                            }))
+                        }),
+                    )
+                    .when_some(
+                        self.active_panel()
+                            .filter(|p| p.read(cx).address().format == FileFormat::Csv),
+                        |el, panel| {
+                            let p = panel.read(cx);
+                            let ov = p.csv_override();
+                            let info = p.csv_info();
+                            let enc_text = match (ov.encoding, info) {
+                                (CsvEncodingChoice::Auto, Some(i)) => {
+                                    format!("{} ▾", i.encoding.short_label())
+                                }
+                                (CsvEncodingChoice::Auto, None) => "Enc ▾".to_string(),
+                                (chosen, _) => format!("{} ▾", chosen.short_label()),
+                            };
+                            let sep_text = match (ov.delimiter, info) {
+                                (CsvDelimiterChoice::Auto, Some(i)) => {
+                                    format!("Sep:{} ▾", i.delimiter.short_label())
+                                }
+                                (CsvDelimiterChoice::Auto, None) => "Sep ▾".to_string(),
+                                (chosen, _) => format!("Sep:{} ▾", chosen.short_label()),
+                            };
+                            let has_header = ov
+                                .has_header
+                                .or_else(|| info.map(|i| i.has_header))
+                                .unwrap_or(true);
+                            let enc_open = self.csv_menu == ActiveCsvMenu::Encoding;
+                            let sep_open = self.csv_menu == ActiveCsvMenu::Delimiter;
+
+                            let enc_btn = Button::new("csv-encoding-btn")
+                                .xsmall()
+                                .label(enc_text)
+                                .tooltip("CSV/TXT Character Encoding (Auto / UTF-8 / GB18030 / Big5 / UTF-16)");
+                            let enc_btn = if enc_open {
+                                enc_btn.primary()
+                            } else {
+                                enc_btn.outline()
+                            };
+
+                            let sep_btn = Button::new("csv-delimiter-btn")
+                                .xsmall()
+                                .label(sep_text)
+                                .tooltip("CSV/TXT Field Delimiter (Auto / Comma / Tab / Pipe / Semicolon / Space)");
+                            let sep_btn = if sep_open {
+                                sep_btn.primary()
+                            } else {
+                                sep_btn.outline()
+                            };
+
+                            let hdr_btn = Button::new("csv-header-toggle")
+                                .xsmall()
+                                .label("Hdr")
+                                .tooltip("Toggle whether row 0 is treated as column header");
+                            let hdr_btn = if has_header {
+                                hdr_btn.primary()
+                            } else {
+                                hdr_btn.outline()
+                            };
+
+                            el.child(enc_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.help_menu_open = false;
+                                this.csv_menu = if this.csv_menu == ActiveCsvMenu::Encoding {
+                                    ActiveCsvMenu::None
+                                } else {
+                                    ActiveCsvMenu::Encoding
+                                };
+                                cx.notify();
+                            })))
+                            .child(sep_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.help_menu_open = false;
+                                this.csv_menu = if this.csv_menu == ActiveCsvMenu::Delimiter {
+                                    ActiveCsvMenu::None
+                                } else {
+                                    ActiveCsvMenu::Delimiter
+                                };
+                                cx.notify();
+                            })))
+                            .child(hdr_btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = ov;
+                                next.has_header = Some(!has_header);
+                                this.apply_active_csv_override(next, cx);
+                            })))
+                        },
+                    )
+                    .child(
+                        Button::new("copy-tsv-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Copy TSV")
+                            .tooltip("Copy Selection as TSV (Ctrl+C)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_copy_tsv(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-tz")
+                            .xsmall()
+                            .outline()
+                            .label(tz.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.format_opts.timezone = this.format_opts.timezone.toggle();
+                                this.broadcast_format_opts(cx);
+                            })),
+                    )
+                    .child({
+                        let btn = Button::new("toggle-raw").xsmall().label("Raw");
+                        let btn = if raw_mode { btn.primary() } else { btn.outline() };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.format_opts.raw_mode = !this.format_opts.raw_mode;
+                            this.broadcast_format_opts(cx);
+                        }))
+                    })
+                    .child({
+                        let candle_label = match candle_scheme {
+                            CandleColorScheme::RedUpGreenDown => "Up: Red",
+                            CandleColorScheme::GreenUpRedDown => "Up: Green",
+                        };
+                        Button::new("toggle-candle")
+                            .xsmall()
+                            .ghost()
+                            .label(candle_label)
+                            .tooltip("Toggle Candlestick Color (Red-Up/Green-Down vs Green-Up/Red-Down)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_candle_scheme(cx);
+                            }))
+                    })
+                    .child({
+                        let btn = Button::new("hot-reload-f5")
+                            .xsmall()
+                            .label(if has_updates { "Reload*" } else { "Reload" })
+                            .tooltip("Lock-Free Hot Reload (F5)");
+                        let btn = if has_updates { btn.warning() } else { btn.ghost() };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_hot_reload(cx);
+                        }))
+                    })
+                    .child(
+                        Button::new("toggle-theme")
+                            .xsmall()
+                            .ghost()
+                            .label(if dark_mode { "Dark" } else { "Light" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let sidebar_bg = theme.sidebar;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+        let list_active = theme.list_active;
+        let list_hover = theme.list_hover;
+        let accent = theme.primary;
+        let mono_font = theme.mono_font_family.clone();
+
+        let flat_rows = flatten_tree(&self.tree_roots, &self.expanded_ids, &self.loading_ids);
+
+        let has_roots = !self.tree_roots.is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(self.config.sidebar_width))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg)
+            .border_r_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg_muted)
+                            .child("EXPLORER"),
+                    )
+                    .child(if has_roots {
+                        Button::new("explorer-clear-all")
+                            .xsmall()
+                            .ghost()
+                            .label("Clear")
+                            .tooltip("Close all opened files & tabs")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_all_roots(window, cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child("1× Preview · 2× Pin")
+                            .into_any_element()
+                    }),
+            )
+            .child(if flat_rows.is_empty() {
+                div()
+                    .flex()
+                    .flex_col()
+                    .p_3()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(fg_muted)
+                    .child("Drop files/folders here or press Ctrl+O:")
+                    .child("• CSV / TXT (.csv, .tsv, .txt, .gz, .zst)")
+                    .child("• Parquet (.parquet, .parq, .pq)")
+                    .child("• Pickle (.pkl, .pickle, .pk, .gz, .zst)")
+                    .child("• HDF5 (.h5, .hdf5)")
+                    .child("• WonderTrader DSB (.dsb, .dmb)")
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("hybrid-tree-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll_handle)
+                            .p_1p5()
+                            .pr_3()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(flat_rows.into_iter().enumerate().map(|(ix, row)| {
+                        let is_selected = self.selected_node_id.as_deref() == Some(&row.id);
+                        let is_modified = row
+                            .file_path
+                            .as_ref()
+                            .is_some_and(|p| self.modified_files.contains(p));
+                        let indent = px((row.depth as f32) * 14.0 + 6.0);
+
+                        let chevron = if !row.expandable {
+                            "·"
+                        } else if row.is_loading {
+                            "…"
+                        } else if row.expanded {
+                            "▾"
+                        } else {
+                            "▸"
+                        };
+
+                        let kind_icon = match &row.kind {
+                            TreeNodeKind::Directory { .. } => "📁",
+                            TreeNodeKind::File { .. } => "📄",
+                            TreeNodeKind::Group { .. } => "🗂",
+                            TreeNodeKind::Dataset { .. } => "⊞",
+                            TreeNodeKind::ScalarPreview { .. } => "◈",
+                            TreeNodeKind::Broken { .. } => "⚠",
+                        };
+
+                        let badge_text = row.badge.clone().unwrap_or_default();
+                        let is_root_row = row.depth == 0;
+                        let root_id_for_close = row.id.clone();
+                        let row_clone = row.clone();
+                        let row_for_chevron = row.clone();
+
+                        div()
+                            .id(("tree-row", ix))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pl(indent)
+                            .pr_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                list_active
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(move |s| s.bg(list_hover))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.on_tree_row_click(
+                                    &row_clone,
+                                    event.click_count(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id(("tree-chevron", ix))
+                                            .w(px(14.0))
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .on_click(cx.listener(
+                                                move |this, _event: &ClickEvent, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_tree_node_expand(
+                                                        &row_for_chevron,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(chevron),
+                                    )
+                                    .child(div().text_xs().child(kind_icon))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_selected { accent } else { fg })
+                                            .truncate()
+                                            .child(row.name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .when(is_modified, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(rgb(0xf59e0b)),
+                                        )
+                                    })
+                                    .when(!badge_text.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(mono_font.clone())
+                                                .text_xs()
+                                                .text_color(fg_muted)
+                                                .child(badge_text),
+                                        )
+                                    })
+                                    .when(is_root_row, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("tree-close", ix))
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .text_xs()
+                                                .text_color(fg_muted)
+                                                .hover(move |s| s.bg(border_color).text_color(fg))
+                                                .on_click(cx.listener(
+                                                    move |this, _ev: &ClickEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.remove_tree_root(
+                                                            &root_id_for_close,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("×"),
+                                        )
+                                    }),
+                            )
+                    })),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(
+                                Scrollbar::vertical(&self.sidebar_scroll_handle)
+                                    .mode(ScrollbarMode::Always),
+                            ),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn render_center_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.tab_order.is_empty() {
+            let theme = cx.theme();
+            let primary = theme.primary;
+            let hover_bg = theme.secondary;
+            let hover_fg = theme.foreground;
+            let muted_fg = theme.muted_foreground;
+
+            let active_ix = self
+                .active_key
+                .as_ref()
+                .and_then(|ak| self.tab_order.iter().position(|k| k == ak))
+                .unwrap_or(0);
+
+            let tabs: Vec<Tab> = self
+                .tab_order
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, key)| {
+                    let panel = self.panels_by_key.get(key)?;
+                    let p = panel.read(cx);
+                    let badge = p.address().format_badge();
+                    let title = p.address().display_title();
+                    let is_preview = p.is_preview();
+                    let is_modified = p.is_externally_modified();
+                    let key_for_close = key.clone();
+
+                    let mut label = div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded(px(3.0))
+                                .bg(primary.opacity(0.18))
+                                .text_color(primary)
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .child(badge),
+                        );
+
+                    let mut name_el = div().text_xs().child(title);
+                    if is_preview {
+                        name_el = name_el.italic();
+                    }
+                    label = label.child(name_el);
+
+                    if is_modified {
+                        label = label.child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(0xf59e0b)),
+                        );
+                    }
+
+                    let close_btn = div()
+                        .id(("workspace-tab-close", ix))
+                        .ml_1()
+                        .px_1()
+                        .rounded(px(3.0))
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab_by_key(&key_for_close, window, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child("×");
+
+                    Some(Tab::new().child(label).suffix(close_btn))
+                })
+                .collect();
+
+            let active_panel = self
+                .active_panel()
+                .or_else(|| self.tab_order.first().and_then(|k| self.panels_by_key.get(k).cloned()));
+
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    TabBar::new("qpeek-workspace-tabs")
+                        .track_scroll(&self.tab_scroll_handle)
+                        .selected_index(active_ix)
+                        .on_click(cx.listener(|this, ix: &usize, _window, cx| {
+                            this.select_tab_by_index(*ix, cx);
+                        }))
+                        .children(tabs),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .children(active_panel),
+                )
+                .into_any_element();
+        }
+
+        let theme = cx.theme();
+        let bg = theme.background;
+        let card_bg = theme.secondary;
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+
+        let hdf5_summary = match &self.hdf5_info {
+            Ok(info) => format!(
+                "Static {} · Filters ready (zlib={}, blosc={}, lzf={}, zstd={})",
+                info.summary_badge(),
+                info.deflate,
+                info.blosc,
+                info.lzf,
+                info.zstd
+            ),
+            Err(err) => format!("HDF5 init error: {err}"),
+        };
+
+        div()
+            .flex_1()
+            .h_full()
+            .bg(bg)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_6()
+                    .max_w(px(660.0))
+                    .rounded(px(8.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_color)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(img(app_brand_icon_md()).w(px(48.0)).h(px(48.0)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .child("qpeek — Zero-Hold Quant Data Explorer"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(fg_muted)
+                            .child("Drag & drop .csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pk / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("welcome-open-file")
+                                    .primary()
+                                    .small()
+                                    .label("Open File (Ctrl+O)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_file_dialog(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("welcome-open-folder")
+                                    .outline()
+                                    .small()
+                                    .label("Open Workspace Folder")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_file_dialog(true, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(border_color)
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child(hdf5_summary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child("All 5 Engines Ready: SIMD CSV / TXT (CJK/UTF-8/UTF-16) · Parquet (.parquet, .parq, .pq · 5 codecs) · Pure-Rust Pickle · HDF5 (Static zlib+blosc+lzf+zstd) · WonderTrader DSB (K-Line/Tick/L2)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child("Shortcuts: Ctrl+O Open · Ctrl+P Quick Search · Ctrl+G Jump Row/Time · Ctrl+1/2/3 Table/Chart/Schema · Ctrl+C Copy TSV · F5 Lock-Free Reload"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.active_overlay == ActiveOverlay::None {
+            return None;
+        }
+        let theme = cx.theme();
+        let card_bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+
+        let dialog_content = match self.active_overlay {
+            ActiveOverlay::None => return None,
+            ActiveOverlay::QuickSwitcher => {
+                let matches = self.quick_switcher_matches(cx);
+                let sel_idx = self
+                    .overlay_selected_idx
+                    .min(matches.len().saturating_sub(1));
+
+                div()
+                    .w(px(560.0))
+                    .max_h(px(460.0))
+                    .rounded(px(8.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .p_2p5()
+                            .border_b_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("Quick Switcher — Fuzzy Search Files & Nodes (Ctrl+P)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .child("Enter Open · ↑/↓ Select · Esc Close"),
+                                    ),
+                            )
+                            .child(Input::new(&self.overlay_input).small()),
+                    )
+                    .child(if matches.is_empty() {
+                        div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child("No matching files or dataset nodes. Open a file or folder with Ctrl+O first.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("quick-switcher-results")
+                            .flex_1()
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(matches.into_iter().enumerate().map(|(ix, item)| {
+                                let is_sel = ix == sel_idx;
+                                let item_click = item.clone();
+                                div()
+                                    .id(("quick-item", ix))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(if is_sel {
+                                        theme.list_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(theme.list_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_quick_item(item_click.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        fg
+                                                    })
+                                                    .truncate()
+                                                    .child(item.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_muted)
+                                                    .truncate()
+                                                    .child(item.subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(3.0))
+                                            .bg(theme.secondary)
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .child(item.badge),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
+                    .into_any_element()
+            }
+
+            ActiveOverlay::GoToRowOrTime => {
+                let hint = self
+                    .active_panel()
+                    .and_then(|p| p.read(cx).meta().cloned())
+                    .map(|m| {
+                        let time_hint = find_primary_time_column(&m)
+                            .map(|(_, col)| {
+                                format!(
+                                    " · Time col '{}' (e.g. 2026-12-04 14:59 or 20261204)",
+                                    col.name
+                                )
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "Row 0..{}{time_hint}",
+                            m.row_count.saturating_sub(1)
+                        )
+                    })
+                    .unwrap_or_else(|| "Enter row number or timestamp".to_string());
+
+                div()
+                    .w(px(480.0))
+                    .rounded(px(8.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Go To Row / Timestamp (Ctrl+G)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child("Enter Jump · Esc Cancel"),
+                            ),
+                    )
+                    .child(Input::new(&self.overlay_input).small())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child(hint),
+                            )
+                            .child(
+                                Button::new("goto-confirm-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Jump")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_active_overlay(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveOverlay::About => {
+                let hdf5_ver = match &self.hdf5_info {
+                    Ok(info) => info.summary_badge(),
+                    Err(_) => "libhdf5 static".to_string(),
+                };
+
+                div()
+                    .w(px(460.0))
+                    .rounded(px(10.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3p5()
+                            .child(img(app_brand_icon_lg()).w(px(64.0)).h(px(64.0)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("qpeek - Quant Peek - Quant Data Explorer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .text_color(theme.primary)
+                                            .child(format!("Version v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .py_2p5()
+                            .px_3()
+                            .rounded(px(6.0))
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(div().text_color(fg_muted).child("名称"))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child("qpeek - Quant Peek - Quant Data Explorer"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(div().text_color(fg_muted).child("版本"))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_color(fg)
+                                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(div().text_color(fg_muted).child("作者"))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_color(fg)
+                                            .child("bwq"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child(format!(
+                                "Engines: CSV / TXT · Parquet · Pickle · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt_1()
+                            .child(
+                                Button::new("about-close-btn")
+                                    .primary()
+                                    .small()
+                                    .label("OK")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overlay(window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .id("qpeek-overlay-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui_kit::black().opacity(0.45))
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(72.0))
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.close_overlay(window, cx);
+                        }
+                        "down" if this.active_overlay == ActiveOverlay::QuickSwitcher => {
+                            cx.stop_propagation();
+                            let count = this.quick_switcher_matches(cx).len();
+                            if count > 0 {
+                                this.overlay_selected_idx =
+                                    (this.overlay_selected_idx + 1).min(count - 1);
+                                cx.notify();
+                            }
+                        }
+                        "up" if this.active_overlay == ActiveOverlay::QuickSwitcher => {
+                            cx.stop_propagation();
+                            this.overlay_selected_idx =
+                                this.overlay_selected_idx.saturating_sub(1);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_overlay(window, cx);
+                    }),
+                )
+                .child(dialog_content)
+                .into_any_element(),
+        )
+    }
+
+    fn render_help_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.help_menu_open {
+            return None;
+        }
+        let theme = cx.theme();
+        let card_bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+
+        Some(
+            div()
+                .id("qpeek-help-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.help_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(34.0))
+                        .left(px(270.0))
+                        .w(px(210.0))
+                        .rounded(px(6.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("help-menu-about")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(|s| s.bg(theme.list_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_overlay(ActiveOverlay::About, window, cx);
+                                }))
+                                .child("About qpeek")
+                                .child(div().text_color(fg_muted).child("F1")),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_csv_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.csv_menu == ActiveCsvMenu::None {
+            return None;
+        }
+        let panel = self.active_panel()?;
+        let p = panel.read(cx);
+        if p.address().format != FileFormat::Csv {
+            return None;
+        }
+        let cur_ov = p.csv_override();
+        let cur_info = p.csv_info();
+
+        let theme = cx.theme();
+        let card_bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let list_hover = theme.list_hover;
+
+        let (right_offset, title, items): (f32, &str, Vec<AnyElement>) = match self.csv_menu {
+            ActiveCsvMenu::None => return None,
+            ActiveCsvMenu::Encoding => {
+                let items = CsvEncodingChoice::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, &choice)| {
+                        let is_selected = cur_ov.encoding == choice;
+                        let detected_hint = if choice == CsvEncodingChoice::Auto {
+                            cur_info.map(|i| format!("({})", i.encoding.short_label()))
+                        } else {
+                            None
+                        };
+                        div()
+                            .id(("csv-enc-opt", ix))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if is_selected { primary } else { fg })
+                            .hover(move |s| s.bg(list_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = cur_ov;
+                                next.encoding = choice;
+                                this.apply_active_csv_override(next, cx);
+                            }))
+                            .child(match detected_hint {
+                                Some(h) => format!("{} {h}", choice.label()),
+                                None => choice.label().to_string(),
+                            })
+                            .child(if is_selected { "✓" } else { "" })
+                            .into_any_element()
+                    })
+                    .collect();
+                (555.0, "Character Encoding", items)
+            }
+            ActiveCsvMenu::Delimiter => {
+                let items = CsvDelimiterChoice::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, &choice)| {
+                        let is_selected = cur_ov.delimiter == choice;
+                        let detected_hint = if choice == CsvDelimiterChoice::Auto {
+                            cur_info.map(|i| format!("({})", i.delimiter.short_label()))
+                        } else {
+                            None
+                        };
+                        div()
+                            .id(("csv-sep-opt", ix))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if is_selected { primary } else { fg })
+                            .hover(move |s| s.bg(list_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = cur_ov;
+                                next.delimiter = choice;
+                                this.apply_active_csv_override(next, cx);
+                            }))
+                            .child(match detected_hint {
+                                Some(h) => format!("{} {h}", choice.label()),
+                                None => choice.label().to_string(),
+                            })
+                            .child(if is_selected { "✓" } else { "" })
+                            .into_any_element()
+                    })
+                    .collect();
+                (480.0, "Field Delimiter", items)
+            }
+        };
+
+        Some(
+            div()
+                .id("qpeek-csv-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.csv_menu = ActiveCsvMenu::None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(34.0))
+                        .right(px(right_offset))
+                        .w(px(190.0))
+                        .rounded(px(6.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg_muted)
+                                .child(title),
+                        )
+                        .children(items),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let bar_bg = theme.title_bar;
+        let fg_muted = theme.muted_foreground;
+        let has_updates = !self.modified_files.is_empty();
+
+        let (active_meta_summary, active_engine_badge) = match self.active_panel() {
+            Some(p) => {
+                let panel = p.read(cx);
+                let pin_tag = if panel.is_preview() {
+                    "Preview"
+                } else {
+                    "Pinned"
+                };
+                let dims = panel
+                    .meta()
+                    .map(|m| format!("{} × {} ({pin_tag})", m.row_count, m.col_count))
+                    .unwrap_or_default();
+                let engine_badge = match panel.address().format {
+                    FileFormat::Parquet => panel
+                        .meta()
+                        .and_then(|m| m.storage_summary.clone())
+                        .map(|s| format!("Parquet · {s}"))
+                        .unwrap_or_else(|| "Parquet".to_string()),
+                    FileFormat::Hdf5 => {
+                        let ver = self
+                            .hdf5_info
+                            .as_ref()
+                            .map(|info| info.version.as_str())
+                            .unwrap_or("static");
+                        panel
+                            .meta()
+                            .and_then(|m| m.storage_summary.clone())
+                            .map(|s| format!("HDF5 {ver} · {s}"))
+                            .unwrap_or_else(|| format!("HDF5 · libhdf5 {ver}"))
+                    }
+                    FileFormat::Pickle => panel
+                        .meta()
+                        .and_then(|m| m.storage_summary.clone())
+                        .map(|s| format!("Pickle · {s}"))
+                        .unwrap_or_else(|| "Pickle".to_string()),
+                    FileFormat::Csv => {
+                        let tag = panel.address().format_badge();
+                        panel
+                            .meta()
+                            .and_then(|m| m.storage_summary.clone())
+                            .map(|s| format!("{tag} · {s}"))
+                            .unwrap_or_else(|| tag.to_string())
+                    }
+                    FileFormat::Dsb => panel
+                        .meta()
+                        .and_then(|m| m.storage_summary.clone())
+                        .map(|s| format!("DSB · {s}"))
+                        .unwrap_or_else(|| "DSB".to_string()),
+                };
+                (dims, engine_badge)
+            }
+            None => (
+                String::new(),
+                "CSV / TXT · Parquet · Pickle · HDF5 · WonderTrader DSB".to_string(),
+            ),
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(26.0))
+            .px_3()
+            .bg(bar_bg)
+            .border_t_1()
+            .border_color(border_color)
+            .text_xs()
+            .text_color(if has_updates {
+                rgb(0xf59e0b).into()
+            } else {
+                fg_muted
+            })
+            .child(self.status_message.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_color(fg_muted)
+                    .when(!active_meta_summary.is_empty(), |el| {
+                        el.child(active_meta_summary)
+                    })
+                    .child("Read-Only · 0 Handles")
+                    .child(active_engine_badge)
+                    .child(self.format_opts.timezone.label())
+                    .child(if self.format_opts.raw_mode {
+                        "RAW"
+                    } else {
+                        "SMART"
+                    }),
+            )
+    }
+}
+
+impl Focusable for QpeekWorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for QpeekWorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+
+        div()
+            .id("qpeek-workspace-root")
+            .key_context(WORKSPACE_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .flex()
+            .flex_col()
+            .relative()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let list: Vec<PathBuf> = paths.paths().to_vec();
+                if !list.is_empty() {
+                    this.ingest_paths(list, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenFiles, window, cx| {
+                this.open_file_dialog(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
+                this.open_file_dialog(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.close_active_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcher, window, cx| {
+                this.open_overlay(ActiveOverlay::QuickSwitcher, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToRowOrTime, window, cx| {
+                this.open_overlay(ActiveOverlay::GoToRowOrTime, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
+                this.open_overlay(ActiveOverlay::About, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.close_overlay(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReloadHot, _window, cx| {
+                this.trigger_hot_reload(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _window, cx| {
+                this.trigger_copy_tsv(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRaw, _window, cx| {
+                this.format_opts.raw_mode = !this.format_opts.raw_mode;
+                this.broadcast_format_opts(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTimezone, _window, cx| {
+                this.format_opts.timezone = this.format_opts.timezone.toggle();
+                this.broadcast_format_opts(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                this.toggle_theme(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCandleScheme, _window, cx| {
+                this.toggle_candle_scheme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTable, _window, cx| {
+                this.set_active_view_tab(WorkspaceViewTab::Table, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToChart, _window, cx| {
+                this.set_active_view_tab(WorkspaceViewTab::Chart, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToSchema, _window, cx| {
+                this.set_active_view_tab(WorkspaceViewTab::SchemaMeta, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RowDown, _window, cx| {
+                if this.active_overlay == ActiveOverlay::QuickSwitcher {
+                    let count = this.quick_switcher_matches(cx).len();
+                    if count > 0 {
+                        this.overlay_selected_idx = (this.overlay_selected_idx + 1).min(count - 1);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if let Some(panel) = this.active_panel() {
+                    panel.update(cx, |p, cx| p.navigate_rows(1, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RowUp, _window, cx| {
+                if this.active_overlay == ActiveOverlay::QuickSwitcher {
+                    this.overlay_selected_idx = this.overlay_selected_idx.saturating_sub(1);
+                    cx.notify();
+                    return;
+                }
+                if let Some(panel) = this.active_panel() {
+                    panel.update(cx, |p, cx| p.navigate_rows(-1, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _window, cx| {
+                if let Some(panel) = this.active_panel() {
+                    panel.update(cx, |p, cx| p.navigate_rows(30, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, _window, cx| {
+                if let Some(panel) = this.active_panel() {
+                    panel.update(cx, |p, cx| p.navigate_rows(-30, cx));
+                }
+            }))
+            .child(self.render_title_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_center_workspace(cx)),
+            )
+            .child(self.render_status_bar(cx))
+            .children(self.render_help_menu(cx))
+            .children(self.render_csv_menu(cx))
+            .children(self.render_overlay(cx))
+    }
+}
