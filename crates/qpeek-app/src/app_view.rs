@@ -1131,7 +1131,6 @@ impl QpeekWorkspaceView {
         let active_tab = self.active_tab;
         let raw_mode = self.format_opts.raw_mode;
         let tz = self.format_opts.timezone;
-        let candle_scheme = self.candle_scheme;
         let dark_mode = self.dark_mode;
         let has_updates = !self.modified_files.is_empty();
 
@@ -1368,20 +1367,6 @@ impl QpeekWorkspaceView {
                             this.format_opts.raw_mode = !this.format_opts.raw_mode;
                             this.broadcast_format_opts(cx);
                         }))
-                    })
-                    .child({
-                        let candle_label = match candle_scheme {
-                            CandleColorScheme::RedUpGreenDown => "Up: Red",
-                            CandleColorScheme::GreenUpRedDown => "Up: Green",
-                        };
-                        Button::new("toggle-candle")
-                            .xsmall()
-                            .ghost()
-                            .label(candle_label)
-                            .tooltip("Toggle Up/Down Color for K-Line Chart & Table Coloring (Red-Up/Green-Down vs Green-Up/Red-Down)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_candle_scheme(cx);
-                            }))
                     })
                     .child({
                         let btn = Button::new("hot-reload-f5")
@@ -2275,16 +2260,25 @@ impl QpeekWorkspaceView {
         let cur_scheme = self.candle_scheme;
         let is_dark = theme.mode == ThemeMode::Dark;
 
-        let swatch_rgb: (u8, u8, u8) = if is_dark {
-            (96, 156, 198)
+        let coral_rgb: (u8, u8, u8) = if is_dark {
+            (220, 106, 114)
         } else {
-            (72, 130, 174)
+            (206, 82, 92)
         };
-        let make_swatch = |alpha: f32| -> Hsla {
+        let sage_rgb: (u8, u8, u8) = if is_dark {
+            (102, 182, 142)
+        } else {
+            (58, 152, 110)
+        };
+        let (up_rgb, down_rgb) = match cur_scheme {
+            CandleColorScheme::RedUpGreenDown => (coral_rgb, sage_rgb),
+            CandleColorScheme::GreenUpRedDown => (sage_rgb, coral_rgb),
+        };
+        let make_swatch = |rgb: (u8, u8, u8), alpha: f32| -> Hsla {
             let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
-            let hex = (u32::from(swatch_rgb.0) << 24)
-                | (u32::from(swatch_rgb.1) << 16)
-                | (u32::from(swatch_rgb.2) << 8)
+            let hex = (u32::from(rgb.0) << 24)
+                | (u32::from(rgb.1) << 16)
+                | (u32::from(rgb.2) << 8)
                 | a;
             gpui_kit::rgba(hex).into()
         };
@@ -2507,12 +2501,25 @@ impl QpeekWorkspaceView {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .w(px(12.0))
+                                                        .flex()
+                                                        .w(px(16.0))
                                                         .h(px(12.0))
                                                         .rounded(px(2.5))
+                                                        .overflow_hidden()
                                                         .border_1()
                                                         .border_color(border)
-                                                        .bg(make_swatch(val * 1.8)),
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.0))
+                                                                .h_full()
+                                                                .bg(make_swatch(down_rgb, val * 1.9)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.0))
+                                                                .h_full()
+                                                                .bg(make_swatch(up_rgb, val * 1.9)),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()

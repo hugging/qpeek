@@ -167,11 +167,11 @@ impl Default for TableHeatmapConfig {
     }
 }
 
-/// Robust per-column normalization bounds computed over cached viewport pages (`[P2, P98]`).
+/// Robust per-column normalization bounds computed over cached viewport pages (`[P2, P50, P98]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColumnHeatScale {
     Disabled,
-    Sequential { lo: f64, hi: f64 },
+    Sequential { lo: f64, mid: f64, hi: f64 },
     Diverging { max_abs: f64 },
 }
 
@@ -263,7 +263,13 @@ pub fn compute_column_heat_scale(values: &[f64]) -> ColumnHeatScale {
     if (hi - lo).abs() <= f64::EPSILON {
         ColumnHeatScale::Disabled
     } else {
-        ColumnHeatScale::Sequential { lo, hi }
+        let p50 = finite[n / 2];
+        let mid = if p50 > lo && p50 < hi {
+            p50
+        } else {
+            (lo + hi) * 0.5
+        };
+        ColumnHeatScale::Sequential { lo, mid, hi }
     }
 }
 
@@ -274,16 +280,15 @@ fn rgba_u8(r: u8, g: u8, b: u8, alpha: f32) -> Hsla {
     gpui_kit::rgba(hex).into()
 }
 
+/// Low-saturation Morandi Up/Down palette driven by `CandleColorScheme`:
+/// - `is_high_or_pos = true`: Up color (Dusty Coral in `RedUpGreenDown`, Sage Green in `GreenUpRedDown`)
+/// - `is_high_or_pos = false`: Down color (Sage Green in `RedUpGreenDown`, Dusty Coral in `GreenUpRedDown`)
 #[inline]
 fn heat_palette_rgb(
     is_dark: bool,
     candle_scheme: CandleColorScheme,
-    is_diverging: bool,
-    is_positive: bool,
+    is_high_or_pos: bool,
 ) -> (u8, u8, u8) {
-    if !is_diverging {
-        return if is_dark { (96, 156, 198) } else { (72, 130, 174) };
-    }
     let coral = if is_dark {
         (220, 106, 114)
     } else {
@@ -294,7 +299,7 @@ fn heat_palette_rgb(
     } else {
         (58, 152, 110)
     };
-    match (candle_scheme, is_positive) {
+    match (candle_scheme, is_high_or_pos) {
         (CandleColorScheme::RedUpGreenDown, true) | (CandleColorScheme::GreenUpRedDown, false) => {
             coral
         }
@@ -899,22 +904,30 @@ impl TableDelegate for QuantTableDelegate {
 
                 match scale {
                     ColumnHeatScale::Disabled => {}
-                    ColumnHeatScale::Sequential { lo, hi } => {
-                        let t = ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+                    ColumnHeatScale::Sequential { lo, mid, hi } => {
+                        let is_high = val >= mid;
+                        let mag = if is_high {
+                            ((val - mid) / (hi - mid).max(1e-12)).clamp(0.0, 1.0) as f32
+                        } else {
+                            ((mid - val) / (mid - lo).max(1e-12)).clamp(0.0, 1.0) as f32
+                        };
+                        let t = ((val - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0) as f32;
                         let (r, g, b) =
-                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, false, true);
+                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, is_high);
                         match self.heatmap.mode {
                             TableHeatmapMode::Off => {}
                             TableHeatmapMode::Tint => {
-                                if t > 0.02 {
-                                    cell_box = cell_box.bg(rgba_u8(r, g, b, t * max_alpha));
+                                if mag > 0.03 {
+                                    cell_box = cell_box.bg(rgba_u8(r, g, b, mag * max_alpha));
                                 }
                             }
                             TableHeatmapMode::Bar => {
                                 cell_box = cell_box.relative();
-                                if t > 0.02 {
+                                if mag > 0.03 {
                                     cell_box =
-                                        cell_box.bg(rgba_u8(r, g, b, t * max_alpha * 0.24));
+                                        cell_box.bg(rgba_u8(r, g, b, mag * max_alpha * 0.24));
+                                }
+                                if t > 0.02 {
                                     micro_bar = Some(
                                         div()
                                             .absolute()
@@ -941,7 +954,7 @@ impl TableDelegate for QuantTableDelegate {
                         let mag = (val.abs() / max_abs).clamp(0.0, 1.0) as f32;
                         let is_pos = val >= 0.0;
                         let (r, g, b) =
-                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, true, is_pos);
+                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, is_pos);
                         match self.heatmap.mode {
                             TableHeatmapMode::Off => {}
                             TableHeatmapMode::Tint => {
@@ -1185,9 +1198,25 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn heatmap_scale_clamps_outliers_detects_diverging_and_skips_time_or_id_columns() {
-        // Sequential column with a single extreme outlier (1850) -> clamped to second highest (120)
+        // Sequential column with a single extreme outlier (1850) -> clamped to second highest (120), centered at P50
         let seq = compute_column_heat_scale(&[14.0, 26.0, 42.0, 63.0, 88.0, 105.0, 120.0, 1850.0]);
-        assert_eq!(seq, ColumnHeatScale::Sequential { lo: 14.0, hi: 120.0 });
+        assert_eq!(
+            seq,
+            ColumnHeatScale::Sequential {
+                lo: 14.0,
+                mid: 88.0,
+                hi: 120.0
+            }
+        );
+
+        // Verify Up: Red vs Up: Green flips high/low colors cleanly for both dark and light themes
+        let up_red_high = heat_palette_rgb(true, CandleColorScheme::RedUpGreenDown, true);
+        let up_red_low = heat_palette_rgb(true, CandleColorScheme::RedUpGreenDown, false);
+        let up_green_high = heat_palette_rgb(true, CandleColorScheme::GreenUpRedDown, true);
+        let up_green_low = heat_palette_rgb(true, CandleColorScheme::GreenUpRedDown, false);
+        assert_eq!(up_red_high, up_green_low);
+        assert_eq!(up_red_low, up_green_high);
+        assert_ne!(up_red_high, up_red_low);
 
         // Diverging zero-crossing column
         let div = compute_column_heat_scale(&[-14.1, -7.8, 0.0, 5.2, 12.4]);

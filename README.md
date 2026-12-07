@@ -1,4 +1,4 @@
-# qpeek — Quant Peek — Quant Data Explorer
+# qpeek: Quant Peek — Fast, Read-Only, Native Quant Data Explorer
 
 **qpeek** is a fast, strictly read-only, native Windows desktop data explorer built in Rust for quantitative research, market data inspection, and multi-gigabyte tabular datasets.
 
