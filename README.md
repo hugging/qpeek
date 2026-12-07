@@ -41,6 +41,7 @@ It compiles into a **single standalone executable** with **zero external runtime
 - **Table View (`Ctrl+1`)**
   - Bidirectional virtual scrolling with frozen `Index` / `timestamp` / `symbol` columns and compact auto-fitted column widths.
   - **Smart vs. Raw Formatting**: Auto-detects Unix epoch (`10/13/16/19`-digit), calendar integers (`YYYYMMDD[HHMM[SS[mmm]]]`), intraday `HHMMSSmmm`, and WonderTrader minute-bar timestamps with `UTC+8` / `UTC` toggle; removes IEEE-754 mantissa noise in Smart mode and shows exact raw values in `Raw` mode.
+  - **Subtle Value Coloring (`Heat: Off / Tint / Bar`)**: Low-saturation sequential slate-blue tint and zero-centered diverging palettes with `[P2, P98]` outlier clamping, automatic date/ID column skipping, and configurable intensity under `Options → Heatmap Intensity`.
   - Rectangular cell/range selection and `Ctrl+C` TSV export for pasting directly into Excel or spreadsheets.
 - **Chart View (`Ctrl+2`)**
   - **Multi-Series Line Chart**: Expandable, real-time filterable & scrollable `X` and `Y` multi-column pickers (designed for 300+ factor column tables).

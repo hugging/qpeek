@@ -3,12 +3,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
-use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::theme::{ActiveTheme as _, ThemeMode};
 use gpui_kit::*;
 use qpeek_core::{
-    format_cell, CellRef, ColumnRole, ColumnSchema, DatasetAddress, DatasetMeta, FormatOptions,
-    LogicalType, SliceRequest, TableSlice,
+    format_cell, CandleColorScheme, CellRef, ColumnRole, ColumnSchema, DatasetAddress, DatasetMeta,
+    FormatOptions, LogicalType, SliceRequest, TableSlice,
 };
+
+use crate::config::{TableHeatmapMode, DEFAULT_HEATMAP_INTENSITY};
 
 /// Number of rows fetched per background lazy page request.
 pub const PAGE_SIZE: usize = 512;
@@ -147,12 +149,169 @@ impl PageCache {
     }
 }
 
+/// Configuration controlling subtle Pandas-style value coloring in `QuantTableDelegate`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableHeatmapConfig {
+    pub mode: TableHeatmapMode,
+    pub intensity: f32,
+    pub candle_scheme: CandleColorScheme,
+}
+
+impl Default for TableHeatmapConfig {
+    fn default() -> Self {
+        Self {
+            mode: TableHeatmapMode::Off,
+            intensity: DEFAULT_HEATMAP_INTENSITY,
+            candle_scheme: CandleColorScheme::RedUpGreenDown,
+        }
+    }
+}
+
+/// Robust per-column normalization bounds computed over cached viewport pages (`[P2, P98]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColumnHeatScale {
+    Disabled,
+    Sequential { lo: f64, hi: f64 },
+    Diverging { max_abs: f64 },
+}
+
+fn is_heatmap_eligible_column(schema: &ColumnSchema) -> bool {
+    if !schema.logical_type.is_numeric() {
+        return false;
+    }
+    if matches!(schema.role, ColumnRole::Index { .. }) {
+        return false;
+    }
+    if schema.inferred_timestamp.is_some()
+        || matches!(
+            schema.logical_type,
+            LogicalType::TimestampNs { .. } | LogicalType::Date32
+        )
+    {
+        return false;
+    }
+    let lower = schema.name.trim().to_ascii_lowercase();
+    let norm = lower.replace([' ', '-'], "_");
+    !matches!(
+        norm.as_str(),
+        "id" | "row_id"
+            | "rowid"
+            | "index"
+            | "idx"
+            | "seq"
+            | "seq_no"
+            | "order_id"
+            | "trade_id"
+            | "ask_order"
+            | "bid_order"
+            | "level_0"
+            | "unnamed:_0"
+    )
+}
+
+fn cell_to_finite_f64(cell: CellRef<'_>) -> Option<f64> {
+    let v = match cell {
+        CellRef::Float64(v) => v,
+        CellRef::Float32(v) => f64::from(v),
+        CellRef::Int64(v) => v as f64,
+        CellRef::UInt64(v) => v as f64,
+        _ => return None,
+    };
+    v.is_finite().then_some(v)
+}
+
+pub fn compute_column_heat_scale(values: &[f64]) -> ColumnHeatScale {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 2 {
+        return ColumnHeatScale::Disabled;
+    }
+    finite.sort_unstable_by(|a, b| a.total_cmp(b));
+    let n = finite.len();
+    let min_v = finite[0];
+    let max_v = finite[n - 1];
+    if (max_v - min_v).abs() <= f64::EPSILON {
+        return ColumnHeatScale::Disabled;
+    }
+
+    if min_v < 0.0 && max_v > 0.0 {
+        let mut abs_vals: Vec<f64> = finite.iter().map(|v| v.abs()).collect();
+        abs_vals.sort_unstable_by(|a, b| a.total_cmp(b));
+        let idx_hi = ((n * 98) / 100).min(n - 1);
+        let mut max_abs = abs_vals[idx_hi];
+        if n >= 4 && abs_vals[n - 2] > 0.0 && max_abs > abs_vals[n - 2] * 3.0 {
+            max_abs = abs_vals[n - 2];
+        }
+        if max_abs <= f64::EPSILON {
+            max_abs = abs_vals[n - 1];
+        }
+        return ColumnHeatScale::Diverging {
+            max_abs: max_abs.max(1e-12),
+        };
+    }
+
+    let idx_lo = (n * 2) / 100;
+    let idx_hi = ((n * 98) / 100).min(n - 1);
+    let mut lo = finite[idx_lo];
+    let mut hi = finite[idx_hi];
+    if n >= 4 && finite[n - 2] > lo && finite[n - 2] > 0.0 && hi > finite[n - 2] * 3.0 {
+        hi = finite[n - 2];
+    }
+    if (hi - lo).abs() <= f64::EPSILON {
+        lo = min_v;
+        hi = max_v;
+    }
+    if (hi - lo).abs() <= f64::EPSILON {
+        ColumnHeatScale::Disabled
+    } else {
+        ColumnHeatScale::Sequential { lo, hi }
+    }
+}
+
+#[inline]
+fn rgba_u8(r: u8, g: u8, b: u8, alpha: f32) -> Hsla {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let hex = (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | a;
+    gpui_kit::rgba(hex).into()
+}
+
+#[inline]
+fn heat_palette_rgb(
+    is_dark: bool,
+    candle_scheme: CandleColorScheme,
+    is_diverging: bool,
+    is_positive: bool,
+) -> (u8, u8, u8) {
+    if !is_diverging {
+        return if is_dark { (96, 156, 198) } else { (72, 130, 174) };
+    }
+    let coral = if is_dark {
+        (220, 106, 114)
+    } else {
+        (206, 82, 92)
+    };
+    let sage = if is_dark {
+        (102, 182, 142)
+    } else {
+        (58, 152, 110)
+    };
+    match (candle_scheme, is_positive) {
+        (CandleColorScheme::RedUpGreenDown, true) | (CandleColorScheme::GreenUpRedDown, false) => {
+            coral
+        }
+        (CandleColorScheme::RedUpGreenDown, false) | (CandleColorScheme::GreenUpRedDown, true) => {
+            sage
+        }
+    }
+}
+
 pub struct QuantTableDelegate {
     address: DatasetAddress,
     total_rows: usize,
     columns: Vec<DisplayColumnSpec>,
+    heat_scales: Vec<ColumnHeatScale>,
     cache: PageCache,
     format_opts: FormatOptions,
+    heatmap: TableHeatmapConfig,
     on_request_page: PageRequestCallback,
     auto_sized_from_content: bool,
     pub last_visible_rows: Range<usize>,
@@ -165,14 +324,17 @@ impl QuantTableDelegate {
     pub fn new(
         address: DatasetAddress,
         format_opts: FormatOptions,
+        heatmap: TableHeatmapConfig,
         on_request_page: PageRequestCallback,
     ) -> Self {
         Self {
             address,
             total_rows: 0,
             columns: Vec::new(),
+            heat_scales: Vec::new(),
             cache: PageCache::default(),
             format_opts,
+            heatmap,
             on_request_page,
             auto_sized_from_content: false,
             last_visible_rows: 0..0,
@@ -185,6 +347,7 @@ impl QuantTableDelegate {
         self.address = address;
         self.total_rows = 0;
         self.columns.clear();
+        self.heat_scales.clear();
         self.cache.clear();
         self.auto_sized_from_content = false;
         self.range_anchor = None;
@@ -195,6 +358,7 @@ impl QuantTableDelegate {
         self.address = meta.address.clone();
         self.total_rows = meta.row_count;
         self.cache.clear();
+        self.heat_scales.clear();
         self.cache
             .set_max_pages(adaptive_max_cached_pages(meta.columns.len()));
         self.auto_sized_from_content = false;
@@ -244,6 +408,7 @@ impl QuantTableDelegate {
         }
 
         self.columns = ordered;
+        self.heat_scales = vec![ColumnHeatScale::Disabled; self.columns.len()];
 
         // Prefetch page 0 immediately
         if self.total_rows > 0 {
@@ -318,8 +483,13 @@ impl QuantTableDelegate {
         self.format_opts = opts;
     }
 
+    pub fn set_heatmap_config(&mut self, heatmap: TableHeatmapConfig) {
+        self.heatmap = heatmap;
+    }
+
     pub fn clear_cache_for_reload(&mut self) {
         self.cache.clear();
+        self.heat_scales.fill(ColumnHeatScale::Disabled);
         self.auto_sized_from_content = false;
         if self.total_rows > 0 {
             let range = if self.last_visible_rows.is_empty() {
@@ -372,7 +542,59 @@ impl QuantTableDelegate {
         }
 
         self.cache.insert(slice);
+        self.recompute_heat_scales();
         should_fit
+    }
+
+    /// Recomputes per-column robust `[P2, P98]` heatmap scales over currently cached `PageCache` pages
+    /// with bounded sampling (`<= 2,048` samples/col) so even 300-column wide tables stay sub-millisecond.
+    fn recompute_heat_scales(&mut self) {
+        const MAX_SAMPLES_PER_COL: usize = 2048;
+
+        if self.heat_scales.len() != self.columns.len() {
+            self.heat_scales = vec![ColumnHeatScale::Disabled; self.columns.len()];
+        }
+        if self.cache.pages.is_empty() || self.columns.is_empty() {
+            self.heat_scales.fill(ColumnHeatScale::Disabled);
+            return;
+        }
+
+        let total_cached_rows: usize = self.cache.pages.values().map(|p| p.row_count).sum();
+        if total_cached_rows < 2 {
+            self.heat_scales.fill(ColumnHeatScale::Disabled);
+            return;
+        }
+        let step = (total_cached_rows / MAX_SAMPLES_PER_COL).max(1);
+        let mut buf: Vec<f64> = Vec::with_capacity(total_cached_rows.min(MAX_SAMPLES_PER_COL) + 16);
+
+        for (disp_ix, spec) in self.columns.iter().enumerate() {
+            if !is_heatmap_eligible_column(&spec.schema) {
+                self.heat_scales[disp_ix] = ColumnHeatScale::Disabled;
+                continue;
+            }
+            buf.clear();
+            for page in self.cache.pages.values() {
+                let col_pos = if page.col_indices.get(spec.source_col_idx)
+                    == Some(&spec.source_col_idx)
+                {
+                    Some(spec.source_col_idx)
+                } else {
+                    page.col_indices.iter().position(|&c| c == spec.source_col_idx)
+                };
+                let Some(col_data) = col_pos.and_then(|p| page.columns.get(p)) else {
+                    continue;
+                };
+                let limit = page.row_count.min(col_data.len());
+                let mut r = 0usize;
+                while r < limit {
+                    if let Some(v) = cell_to_finite_f64(col_data.cell_at(r)) {
+                        buf.push(v);
+                    }
+                    r += step;
+                }
+            }
+            self.heat_scales[disp_ix] = compute_column_heat_scale(&buf);
+        }
     }
 
     pub fn ensure_pages_for_range(&mut self, rows: Range<usize>) {
@@ -662,6 +884,135 @@ impl TableDelegate for QuantTableDelegate {
                 .into_any_element();
         }
 
+        // Subtle Pandas-style value coloring (`Tint` or `Bar`), skipped when cell is inside selection rect
+        let mut micro_bar: Option<AnyElement> = None;
+        if !in_range && self.heatmap.mode != TableHeatmapMode::Off {
+            if let Some(val) = cell_to_finite_f64(cell_ref) {
+                let scale = self
+                    .heat_scales
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(ColumnHeatScale::Disabled);
+                let is_dark = theme.mode == ThemeMode::Dark;
+                let max_alpha = self.heatmap.intensity;
+                let bar_alpha = (max_alpha * 3.1).min(0.65);
+
+                match scale {
+                    ColumnHeatScale::Disabled => {}
+                    ColumnHeatScale::Sequential { lo, hi } => {
+                        let t = ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+                        let (r, g, b) =
+                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, false, true);
+                        match self.heatmap.mode {
+                            TableHeatmapMode::Off => {}
+                            TableHeatmapMode::Tint => {
+                                if t > 0.02 {
+                                    cell_box = cell_box.bg(rgba_u8(r, g, b, t * max_alpha));
+                                }
+                            }
+                            TableHeatmapMode::Bar => {
+                                cell_box = cell_box.relative();
+                                if t > 0.02 {
+                                    cell_box =
+                                        cell_box.bg(rgba_u8(r, g, b, t * max_alpha * 0.24));
+                                    micro_bar = Some(
+                                        div()
+                                            .absolute()
+                                            .left(px(3.0))
+                                            .right(px(3.0))
+                                            .bottom(px(1.0))
+                                            .h(px(2.5))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(t))
+                                                    .rounded(px(1.5))
+                                                    .bg(rgba_u8(r, g, b, bar_alpha)),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ColumnHeatScale::Diverging { max_abs } => {
+                        let mag = (val.abs() / max_abs).clamp(0.0, 1.0) as f32;
+                        let is_pos = val >= 0.0;
+                        let (r, g, b) =
+                            heat_palette_rgb(is_dark, self.heatmap.candle_scheme, true, is_pos);
+                        match self.heatmap.mode {
+                            TableHeatmapMode::Off => {}
+                            TableHeatmapMode::Tint => {
+                                if mag > 0.01 {
+                                    cell_box = cell_box.bg(rgba_u8(r, g, b, mag * max_alpha));
+                                }
+                            }
+                            TableHeatmapMode::Bar => {
+                                cell_box = cell_box.relative();
+                                if mag > 0.01 {
+                                    cell_box =
+                                        cell_box.bg(rgba_u8(r, g, b, mag * max_alpha * 0.22));
+                                }
+                                let zero_tick_color = if is_dark {
+                                    rgba_u8(255, 255, 255, 0.16)
+                                } else {
+                                    rgba_u8(0, 0, 0, 0.14)
+                                };
+                                let neg_frac = if !is_pos && mag > 0.01 { mag } else { 0.0 };
+                                let pos_frac = if is_pos && mag > 0.01 { mag } else { 0.0 };
+                                let bar_col = rgba_u8(r, g, b, bar_alpha);
+
+                                let mut left_half =
+                                    div().w(relative(0.5)).h_full().flex().justify_end();
+                                if neg_frac > 0.0 {
+                                    left_half = left_half.child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(neg_frac))
+                                            .rounded(px(1.5))
+                                            .bg(bar_col),
+                                    );
+                                }
+                                let mut right_half =
+                                    div().w(relative(0.5)).h_full().flex().justify_start();
+                                if pos_frac > 0.0 {
+                                    right_half = right_half.child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pos_frac))
+                                            .rounded(px(1.5))
+                                            .bg(bar_col),
+                                    );
+                                }
+                                micro_bar = Some(
+                                    div()
+                                        .absolute()
+                                        .left(px(3.0))
+                                        .right(px(3.0))
+                                        .bottom(px(1.0))
+                                        .h(px(2.5))
+                                        .flex()
+                                        .items_center()
+                                        .child(left_half)
+                                        .child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(4.0))
+                                                .bg(zero_tick_color)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(right_half)
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut text_el = div()
             .truncate()
             .text_xs()
@@ -669,6 +1020,10 @@ impl TableDelegate for QuantTableDelegate {
 
         if formatted.is_numeric_or_time {
             text_el = text_el.font_family(mono_font);
+        }
+
+        if let Some(bar_el) = micro_bar {
+            cell_box = cell_box.child(bar_el);
         }
 
         cell_box.child(text_el.child(formatted.text)).into_any_element()
@@ -756,6 +1111,7 @@ mod tests {
                 raw_mode: false,
                 timezone: DisplayTimezone::UtcPlus8,
             },
+            TableHeatmapConfig::default(),
             Rc::new(move |req| req_clone.borrow_mut().push(req)),
         );
 
@@ -825,5 +1181,49 @@ mod tests {
         assert_eq!(adaptive_max_cached_pages(8), 32);
         assert!(adaptive_max_cached_pages(100) <= 10);
         assert_eq!(adaptive_max_cached_pages(340), 4);
+    }
+
+    #[core::prelude::v1::test]
+    fn heatmap_scale_clamps_outliers_detects_diverging_and_skips_time_or_id_columns() {
+        // Sequential column with a single extreme outlier (1850) -> clamped to second highest (120)
+        let seq = compute_column_heat_scale(&[14.0, 26.0, 42.0, 63.0, 88.0, 105.0, 120.0, 1850.0]);
+        assert_eq!(seq, ColumnHeatScale::Sequential { lo: 14.0, hi: 120.0 });
+
+        // Diverging zero-crossing column
+        let div = compute_column_heat_scale(&[-14.1, -7.8, 0.0, 5.2, 12.4]);
+        assert_eq!(div, ColumnHeatScale::Diverging { max_abs: 14.1 });
+
+        // Constant column -> Disabled
+        assert_eq!(
+            compute_column_heat_scale(&[42.0, 42.0, 42.0]),
+            ColumnHeatScale::Disabled
+        );
+
+        // Eligibility checks
+        let price_col = ColumnSchema {
+            index: 0,
+            name: "price".to_string(),
+            raw_type: "f64".to_string(),
+            logical_type: LogicalType::Float64,
+            role: ColumnRole::Regular,
+            nullable: false,
+            frozen_by_default: false,
+            inferred_timestamp: None,
+            stats: None,
+        };
+        assert!(is_heatmap_eligible_column(&price_col));
+
+        let mut date_col = price_col.clone();
+        date_col.name = "trading_date".to_string();
+        date_col.inferred_timestamp = Some(TimestampEncoding::CalendarDate8);
+        assert!(!is_heatmap_eligible_column(&date_col));
+
+        let mut id_col = price_col.clone();
+        id_col.name = "order_id".to_string();
+        assert!(!is_heatmap_eligible_column(&id_col));
+
+        let mut idx_col = price_col;
+        idx_col.role = ColumnRole::Index { level: 0 };
+        assert!(!is_heatmap_eligible_column(&idx_col));
     }
 }

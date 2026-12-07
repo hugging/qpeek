@@ -4,6 +4,48 @@ use std::path::{Path, PathBuf};
 use qpeek_core::{CandleColorScheme, DisplayTimezone};
 use serde::{Deserialize, Serialize};
 
+/// Three-state subtle numeric value coloring mode for the Table view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableHeatmapMode {
+    #[default]
+    Off,
+    Tint,
+    Bar,
+}
+
+impl TableHeatmapMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Tint, Self::Bar];
+
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Tint,
+            Self::Tint => Self::Bar,
+            Self::Bar => Self::Off,
+        }
+    }
+
+    pub const fn button_label(self) -> &'static str {
+        match self {
+            Self::Off => "Heat: Off",
+            Self::Tint => "Heat: Tint",
+            Self::Bar => "Heat: Bar",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Tint => "Tint",
+            Self::Bar => "Bar",
+        }
+    }
+}
+
+pub const DEFAULT_HEATMAP_INTENSITY: f32 = 0.15;
+pub const MIN_HEATMAP_INTENSITY: f32 = 0.06;
+pub const MAX_HEATMAP_INTENSITY: f32 = 0.28;
+
 /// Persisted user preferences stored in `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,6 +54,8 @@ pub struct AppConfig {
     pub timezone: DisplayTimezone,
     pub raw_mode: bool,
     pub candle_scheme: CandleColorScheme,
+    pub heatmap_mode: TableHeatmapMode,
+    pub heatmap_intensity: f32,
     pub sidebar_width: f32,
     pub window_width: f32,
     pub window_height: f32,
@@ -24,6 +68,8 @@ impl Default for AppConfig {
             timezone: DisplayTimezone::UtcPlus8,
             raw_mode: false,
             candle_scheme: CandleColorScheme::RedUpGreenDown,
+            heatmap_mode: TableHeatmapMode::Off,
+            heatmap_intensity: DEFAULT_HEATMAP_INTENSITY,
             sidebar_width: 268.0,
             window_width: 1360.0,
             window_height: 860.0,
@@ -77,6 +123,12 @@ impl AppConfig {
         self.sidebar_width = self.sidebar_width.clamp(180.0, 520.0);
         self.window_width = self.window_width.clamp(800.0, 3840.0);
         self.window_height = self.window_height.clamp(520.0, 2160.0);
+        if !self.heatmap_intensity.is_finite() {
+            self.heatmap_intensity = DEFAULT_HEATMAP_INTENSITY;
+        }
+        self.heatmap_intensity = self
+            .heatmap_intensity
+            .clamp(MIN_HEATMAP_INTENSITY, MAX_HEATMAP_INTENSITY);
         self
     }
 }
@@ -116,6 +168,8 @@ mod tests {
         assert!(initial.dark_mode);
         assert_eq!(initial.timezone, DisplayTimezone::UtcPlus8);
         assert_eq!(initial.candle_scheme, CandleColorScheme::RedUpGreenDown);
+        assert_eq!(initial.heatmap_mode, TableHeatmapMode::Off);
+        assert!((initial.heatmap_intensity - 0.15).abs() < 1e-6);
 
         // Save customized values and reload
         let mut custom = initial;
@@ -123,6 +177,8 @@ mod tests {
         custom.raw_mode = true;
         custom.timezone = DisplayTimezone::Utc;
         custom.candle_scheme = CandleColorScheme::GreenUpRedDown;
+        custom.heatmap_mode = TableHeatmapMode::Tint;
+        custom.heatmap_intensity = 0.19;
         custom.save_to(&cfg_path).expect("save config");
 
         let reloaded = AppConfig::load_or_create(&cfg_path);
@@ -133,6 +189,8 @@ mod tests {
         let partial = AppConfig::load_or_create(&cfg_path);
         assert!(!partial.dark_mode);
         assert_eq!(partial.timezone, DisplayTimezone::UtcPlus8);
+        assert_eq!(partial.heatmap_mode, TableHeatmapMode::Off);
+        assert!((partial.heatmap_intensity - 0.15).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&dir);
     }

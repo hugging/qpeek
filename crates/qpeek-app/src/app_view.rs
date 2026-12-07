@@ -24,8 +24,12 @@ use crate::actions::{
     PageUp, QuickSwitcher, ReloadHot, RowDown, RowUp, ShowAbout, SwitchToChart, SwitchToSchema,
     SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone, WORKSPACE_CONTEXT,
 };
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, TableHeatmapMode, DEFAULT_HEATMAP_INTENSITY, MAX_HEATMAP_INTENSITY,
+    MIN_HEATMAP_INTENSITY,
+};
 use crate::dataset_panel::{make_page_request_callback, DatasetTabPanel, WorkspaceViewTab};
+use crate::table_view::TableHeatmapConfig;
 use crate::hybrid_tree::{
     find_node, flatten_tree, openable_address_for_node, set_directory_children, set_file_children,
     upsert_root_path, FlatTreeRow,
@@ -127,11 +131,14 @@ pub struct QpeekWorkspaceView {
     active_tab: WorkspaceViewTab,
     format_opts: FormatOptions,
     candle_scheme: CandleColorScheme,
+    heatmap_mode: TableHeatmapMode,
+    heatmap_intensity: f32,
     dark_mode: bool,
     status_message: String,
 
-    // Ctrl+P Quick Switcher, Ctrl+G Go-To, & Help -> About modal/menu state
+    // Ctrl+P Quick Switcher, Ctrl+G Go-To, & Options / Help dropdown menu state
     active_overlay: ActiveOverlay,
+    options_menu_open: bool,
     help_menu_open: bool,
     csv_menu: ActiveCsvMenu,
     overlay_input: Entity<InputState>,
@@ -221,6 +228,8 @@ impl QpeekWorkspaceView {
             timezone: config.timezone,
         };
         let candle_scheme = config.candle_scheme;
+        let heatmap_mode = config.heatmap_mode;
+        let heatmap_intensity = config.heatmap_intensity;
         let dark_mode = config.dark_mode;
 
         let mut this = Self {
@@ -243,9 +252,12 @@ impl QpeekWorkspaceView {
             active_tab: WorkspaceViewTab::Table,
             format_opts,
             candle_scheme,
+            heatmap_mode,
+            heatmap_intensity,
             dark_mode,
             status_message: "Ready · Zero-Hold Handle (0 open file descriptors)".to_string(),
             active_overlay: ActiveOverlay::None,
+            options_menu_open: false,
             help_menu_open: false,
             csv_menu: ActiveCsvMenu::None,
             overlay_input,
@@ -507,12 +519,14 @@ impl QpeekWorkspaceView {
 
         let format_opts = self.format_opts;
         let candle_scheme = self.candle_scheme;
+        let heatmap = self.current_heatmap_config();
         let panel = cx.new(|cx| {
             DatasetTabPanel::new(
                 address.clone(),
                 is_preview,
                 format_opts,
                 candle_scheme,
+                heatmap,
                 on_request_page,
                 on_request_chart,
                 on_slice_3d_changed,
@@ -744,7 +758,38 @@ impl QpeekWorkspaceView {
         self.config.timezone = self.format_opts.timezone;
         self.config.raw_mode = self.format_opts.raw_mode;
         self.config.candle_scheme = self.candle_scheme;
+        self.config.heatmap_mode = self.heatmap_mode;
+        self.config.heatmap_intensity = self.heatmap_intensity;
         let _ = self.config.save_to(&self.config_path);
+    }
+
+    fn current_heatmap_config(&self) -> TableHeatmapConfig {
+        TableHeatmapConfig {
+            mode: self.heatmap_mode,
+            intensity: self.heatmap_intensity,
+            candle_scheme: self.candle_scheme,
+        }
+    }
+
+    fn broadcast_heatmap_config(&mut self, cx: &mut Context<Self>) {
+        self.persist_config();
+        let cfg = self.current_heatmap_config();
+        for panel in self.panels_by_key.values() {
+            panel.update(cx, |p, cx| p.set_heatmap_config(cfg, cx));
+        }
+        cx.notify();
+    }
+
+    fn set_heatmap_mode(&mut self, mode: TableHeatmapMode, cx: &mut Context<Self>) {
+        self.heatmap_mode = mode;
+        self.broadcast_heatmap_config(cx);
+    }
+
+    fn set_heatmap_intensity(&mut self, intensity: f32, cx: &mut Context<Self>) {
+        let clamped = ((intensity * 100.0).round() / 100.0)
+            .clamp(MIN_HEATMAP_INTENSITY, MAX_HEATMAP_INTENSITY);
+        self.heatmap_intensity = clamped;
+        self.broadcast_heatmap_config(cx);
     }
 
     fn evict_file_cache_if_unused(&self, file_path: &std::path::Path) {
@@ -911,6 +956,7 @@ impl QpeekWorkspaceView {
             cx.notify();
             return;
         }
+        self.options_menu_open = false;
         self.help_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         self.active_overlay = overlay;
@@ -926,6 +972,7 @@ impl QpeekWorkspaceView {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_menu = self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
+        self.options_menu_open = false;
         self.help_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         if self.active_overlay != ActiveOverlay::None || had_menu {
@@ -1079,6 +1126,7 @@ impl QpeekWorkspaceView {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let raw_mode = self.format_opts.raw_mode;
+        let heatmap_mode = self.heatmap_mode;
         let tz = self.format_opts.timezone;
         let candle_scheme = self.candle_scheme;
         let dark_mode = self.dark_mode;
@@ -1135,6 +1183,26 @@ impl QpeekWorkspaceView {
                             })),
                     )
                     .child({
+                        let btn = Button::new("options-menu-btn")
+                            .xsmall()
+                            .label(if self.options_menu_open {
+                                "Options ▴"
+                            } else {
+                                "Options ▾"
+                            });
+                        let btn = if self.options_menu_open {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.csv_menu = ActiveCsvMenu::None;
+                            this.help_menu_open = false;
+                            this.options_menu_open = !this.options_menu_open;
+                            cx.notify();
+                        }))
+                    })
+                    .child({
                         let btn = Button::new("help-menu-btn")
                             .xsmall()
                             .label(if self.help_menu_open { "Help ▴" } else { "Help ▾" });
@@ -1145,6 +1213,7 @@ impl QpeekWorkspaceView {
                         };
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.csv_menu = ActiveCsvMenu::None;
+                            this.options_menu_open = false;
                             this.help_menu_open = !this.help_menu_open;
                             cx.notify();
                         }))
@@ -1243,6 +1312,7 @@ impl QpeekWorkspaceView {
                             };
 
                             el.child(enc_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.options_menu_open = false;
                                 this.help_menu_open = false;
                                 this.csv_menu = if this.csv_menu == ActiveCsvMenu::Encoding {
                                     ActiveCsvMenu::None
@@ -1252,6 +1322,7 @@ impl QpeekWorkspaceView {
                                 cx.notify();
                             })))
                             .child(sep_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.options_menu_open = false;
                                 this.help_menu_open = false;
                                 this.csv_menu = if this.csv_menu == ActiveCsvMenu::Delimiter {
                                     ActiveCsvMenu::None
@@ -1293,6 +1364,23 @@ impl QpeekWorkspaceView {
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.format_opts.raw_mode = !this.format_opts.raw_mode;
                             this.broadcast_format_opts(cx);
+                        }))
+                    })
+                    .child({
+                        let btn = Button::new("toggle-heatmap")
+                            .xsmall()
+                            .label(heatmap_mode.button_label())
+                            .tooltip(
+                                "Table Value Coloring (Off / Subtle Tint / Micro Bar) · Configure Intensity in Options",
+                            );
+                        let btn = if heatmap_mode != TableHeatmapMode::Off {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            let next = this.heatmap_mode.cycle();
+                            this.set_heatmap_mode(next, cx);
                         }))
                     })
                     .child({
@@ -2184,6 +2272,238 @@ impl QpeekWorkspaceView {
         )
     }
 
+    fn render_options_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.options_menu_open {
+            return None;
+        }
+        let theme = cx.theme();
+        let card_bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let list_hover = theme.list_hover;
+        let mono_font = theme.mono_font_family.clone();
+        let cur_mode = self.heatmap_mode;
+        let cur_intensity = self.heatmap_intensity;
+        let is_dark = theme.mode == ThemeMode::Dark;
+
+        let swatch_rgb: (u8, u8, u8) = if is_dark {
+            (96, 156, 198)
+        } else {
+            (72, 130, 174)
+        };
+        let make_swatch = |alpha: f32| -> Hsla {
+            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let hex = (u32::from(swatch_rgb.0) << 24)
+                | (u32::from(swatch_rgb.1) << 16)
+                | (u32::from(swatch_rgb.2) << 8)
+                | a;
+            gpui_kit::rgba(hex).into()
+        };
+
+        const PRESETS: &[(f32, &str)] = &[
+            (0.08, "Ultra Subtle"),
+            (0.11, "Subtle"),
+            (0.15, "Balanced (Default)"),
+            (0.19, "Medium"),
+            (0.24, "Rich"),
+        ];
+
+        Some(
+            div()
+                .id("qpeek-options-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.options_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(34.0))
+                        .left(px(266.0))
+                        .w(px(252.0))
+                        .rounded(px(6.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg_muted)
+                                .child("Table Value Coloring")
+                                .child(
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_color(fg)
+                                        .child(cur_mode.short_label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(TableHeatmapMode::ALL.iter().enumerate().map(
+                                    |(ix, &mode)| {
+                                        let active = mode == cur_mode;
+                                        let btn = Button::new(("opt-heat-mode", ix))
+                                            .xsmall()
+                                            .label(mode.short_label());
+                                        let btn = if active { btn.primary() } else { btn.outline() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_heatmap_mode(mode, cx);
+                                        }))
+                                    },
+                                )),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(border).my_0p5())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg_muted)
+                                .child("Heatmap Intensity")
+                                .child(
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_color(primary)
+                                        .child(format!("{cur_intensity:.2}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("opt-heat-dec")
+                                                .xsmall()
+                                                .outline()
+                                                .label("-0.01")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_heatmap_intensity(
+                                                        this.heatmap_intensity - 0.01,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("opt-heat-inc")
+                                                .xsmall()
+                                                .outline()
+                                                .label("+0.01")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_heatmap_intensity(
+                                                        this.heatmap_intensity + 0.01,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("opt-heat-reset")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_heatmap_intensity(
+                                                DEFAULT_HEATMAP_INTENSITY,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .children(PRESETS.iter().enumerate().map(|(ix, &(val, label))| {
+                                    let is_selected = (cur_intensity - val).abs() < 0.005;
+                                    div()
+                                        .id(("opt-heat-preset", ix))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(if is_selected { primary } else { fg })
+                                        .hover(move |s| s.bg(list_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_heatmap_intensity(val, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(12.0))
+                                                        .h(px(12.0))
+                                                        .rounded(px(2.5))
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .bg(make_swatch(val * 1.8)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font.clone())
+                                                        .child(format!("{val:.2}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(if is_selected {
+                                                            primary
+                                                        } else {
+                                                            fg_muted
+                                                        })
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(if is_selected { "✓" } else { "" })
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_help_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.help_menu_open {
             return None;
@@ -2212,7 +2532,7 @@ impl QpeekWorkspaceView {
                     div()
                         .absolute()
                         .top(px(34.0))
-                        .left(px(270.0))
+                        .left(px(340.0))
                         .w(px(210.0))
                         .rounded(px(6.0))
                         .bg(card_bg)
@@ -2627,6 +2947,7 @@ impl Render for QpeekWorkspaceView {
                     .child(self.render_center_workspace(cx)),
             )
             .child(self.render_status_bar(cx))
+            .children(self.render_options_menu(cx))
             .children(self.render_help_menu(cx))
             .children(self.render_csv_menu(cx))
             .children(self.render_overlay(cx))

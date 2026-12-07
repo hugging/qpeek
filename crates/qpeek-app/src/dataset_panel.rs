@@ -13,7 +13,7 @@ use qpeek_core::{
 
 use crate::chart_view::{ChartRequestCallback, ChartView};
 use crate::schema_view::render_schema_meta_view;
-use crate::table_view::{PageRequestCallback, QuantTableDelegate};
+use crate::table_view::{PageRequestCallback, QuantTableDelegate, TableHeatmapConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceViewTab {
@@ -41,6 +41,7 @@ pub struct DatasetTabPanel {
     is_preview: bool,
     active_view: WorkspaceViewTab,
     format_opts: FormatOptions,
+    heatmap: TableHeatmapConfig,
     meta: Option<DatasetMeta>,
     error: Option<String>,
     loading_meta: bool,
@@ -59,13 +60,15 @@ impl DatasetTabPanel {
         is_preview: bool,
         format_opts: FormatOptions,
         candle_scheme: CandleColorScheme,
+        heatmap: TableHeatmapConfig,
         on_request_page: PageRequestCallback,
         on_request_chart: ChartRequestCallback,
         on_slice_3d_changed: OnSlice3DChangedCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = QuantTableDelegate::new(address.clone(), format_opts, on_request_page);
+        let delegate =
+            QuantTableDelegate::new(address.clone(), format_opts, heatmap, on_request_page);
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .cell_selectable(true)
@@ -92,6 +95,7 @@ impl DatasetTabPanel {
             is_preview,
             active_view: WorkspaceViewTab::Table,
             format_opts,
+            heatmap,
             meta: None,
             error: None,
             loading_meta: true,
@@ -204,8 +208,24 @@ impl DatasetTabPanel {
     }
 
     pub fn set_candle_scheme(&mut self, scheme: CandleColorScheme, cx: &mut Context<Self>) {
+        self.heatmap.candle_scheme = scheme;
+        let heatmap = self.heatmap;
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_heatmap_config(heatmap);
+            cx.notify();
+        });
         self.chart_view
             .update(cx, |chart, cx| chart.set_candle_scheme(scheme, cx));
+        cx.notify();
+    }
+
+    pub fn set_heatmap_config(&mut self, heatmap: TableHeatmapConfig, cx: &mut Context<Self>) {
+        self.heatmap = heatmap;
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_heatmap_config(heatmap);
+            cx.notify();
+        });
+        cx.notify();
     }
 
     pub fn apply_meta(&mut self, meta: DatasetMeta, cx: &mut Context<Self>) {
