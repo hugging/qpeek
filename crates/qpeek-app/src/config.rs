@@ -17,22 +17,6 @@ pub enum TableHeatmapMode {
 impl TableHeatmapMode {
     pub const ALL: &'static [Self] = &[Self::Off, Self::Tint, Self::Bar];
 
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::Tint,
-            Self::Tint => Self::Bar,
-            Self::Bar => Self::Off,
-        }
-    }
-
-    pub const fn button_label(self) -> &'static str {
-        match self {
-            Self::Off => "Heat: Off",
-            Self::Tint => "Heat: Tint",
-            Self::Bar => "Heat: Bar",
-        }
-    }
-
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Off => "Off",

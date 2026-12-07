@@ -938,12 +938,16 @@ impl QpeekWorkspaceView {
     }
 
     fn toggle_candle_scheme(&mut self, cx: &mut Context<Self>) {
-        self.candle_scheme = match self.candle_scheme {
+        let next = match self.candle_scheme {
             CandleColorScheme::RedUpGreenDown => CandleColorScheme::GreenUpRedDown,
             CandleColorScheme::GreenUpRedDown => CandleColorScheme::RedUpGreenDown,
         };
+        self.set_candle_scheme(next, cx);
+    }
+
+    fn set_candle_scheme(&mut self, scheme: CandleColorScheme, cx: &mut Context<Self>) {
+        self.candle_scheme = scheme;
         self.persist_config();
-        let scheme = self.candle_scheme;
         for panel in self.panels_by_key.values() {
             panel.update(cx, |p, cx| p.set_candle_scheme(scheme, cx));
         }
@@ -1126,7 +1130,6 @@ impl QpeekWorkspaceView {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let raw_mode = self.format_opts.raw_mode;
-        let heatmap_mode = self.heatmap_mode;
         let tz = self.format_opts.timezone;
         let candle_scheme = self.candle_scheme;
         let dark_mode = self.dark_mode;
@@ -1367,23 +1370,6 @@ impl QpeekWorkspaceView {
                         }))
                     })
                     .child({
-                        let btn = Button::new("toggle-heatmap")
-                            .xsmall()
-                            .label(heatmap_mode.button_label())
-                            .tooltip(
-                                "Table Value Coloring (Off / Subtle Tint / Micro Bar) · Configure Intensity in Options",
-                            );
-                        let btn = if heatmap_mode != TableHeatmapMode::Off {
-                            btn.primary()
-                        } else {
-                            btn.outline()
-                        };
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            let next = this.heatmap_mode.cycle();
-                            this.set_heatmap_mode(next, cx);
-                        }))
-                    })
-                    .child({
                         let candle_label = match candle_scheme {
                             CandleColorScheme::RedUpGreenDown => "Up: Red",
                             CandleColorScheme::GreenUpRedDown => "Up: Green",
@@ -1392,7 +1378,7 @@ impl QpeekWorkspaceView {
                             .xsmall()
                             .ghost()
                             .label(candle_label)
-                            .tooltip("Toggle Candlestick Color (Red-Up/Green-Down vs Green-Up/Red-Down)")
+                            .tooltip("Toggle Up/Down Color for K-Line Chart & Table Coloring (Red-Up/Green-Down vs Green-Up/Red-Down)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_candle_scheme(cx);
                             }))
@@ -2286,6 +2272,7 @@ impl QpeekWorkspaceView {
         let mono_font = theme.mono_font_family.clone();
         let cur_mode = self.heatmap_mode;
         let cur_intensity = self.heatmap_intensity;
+        let cur_scheme = self.candle_scheme;
         let is_dark = theme.mode == ThemeMode::Dark;
 
         let swatch_rgb: (u8, u8, u8) = if is_dark {
@@ -2376,6 +2363,52 @@ impl QpeekWorkspaceView {
                                         }))
                                     },
                                 )),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(border).my_0p5())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg_muted)
+                                .child("Up / Down Color (Table & K-Line)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let active =
+                                        cur_scheme == CandleColorScheme::RedUpGreenDown;
+                                    let btn = Button::new("opt-color-red-up")
+                                        .xsmall()
+                                        .label("Up: Red");
+                                    let btn = if active { btn.primary() } else { btn.outline() };
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_candle_scheme(
+                                            CandleColorScheme::RedUpGreenDown,
+                                            cx,
+                                        );
+                                    }))
+                                })
+                                .child({
+                                    let active =
+                                        cur_scheme == CandleColorScheme::GreenUpRedDown;
+                                    let btn = Button::new("opt-color-green-up")
+                                        .xsmall()
+                                        .label("Up: Green");
+                                    let btn = if active { btn.primary() } else { btn.outline() };
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_candle_scheme(
+                                            CandleColorScheme::GreenUpRedDown,
+                                            cx,
+                                        );
+                                    }))
+                                }),
                         )
                         .child(div().h(px(1.0)).w_full().bg(border).my_0p5())
                         .child(
