@@ -185,11 +185,15 @@ pub fn openable_address_for_node(kind: &TreeNodeKind) -> Option<DatasetAddress> 
         TreeNodeKind::Dataset { address, .. } | TreeNodeKind::ScalarPreview { address, .. } => {
             Some(address.clone())
         }
-        // Convenience: clicking a `.parquet`/`.pq`, `.pkl`/`.pickle`/`.pk`, or `.csv`/`.tsv`/`.txt` file directly opens its table!
+        // Convenience: clicking a `.parquet`/`.parq`/`.pq`, `.pkl`/`.pk`, `.npy`/`.npz`, `.csv`/`.tsv`/`.txt`, or `.dsb` file directly opens its table!
         TreeNodeKind::File { path, detected, .. }
             if matches!(
                 detected.format,
-                FileFormat::Parquet | FileFormat::Pickle | FileFormat::Csv | FileFormat::Dsb
+                FileFormat::Parquet
+                    | FileFormat::Pickle
+                    | FileFormat::Numpy
+                    | FileFormat::Csv
+                    | FileFormat::Dsb
             ) =>
         {
             Some(DatasetAddress::new(path, detected.format, "/"))

@@ -28,6 +28,7 @@ It compiles into a **single standalone executable** with **zero external runtime
 | **CSV / TXT** | `.csv`, `.tsv`, `.txt`, `.gz`, `.zst` | SIMD (`memchr`) sparse line index, auto-sniffed delimiters (`,`, `\t`, `\|`, `;`, whitespace, line), auto/manual encodings (`UTF-8`, `UTF-16 LE/BE`, `GB18030/GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `Win-1252`), incremental tail hot reload |
 | **Parquet** | `.parquet`, `.parq`, `.pq` | Pure-Rust Apache Arrow/Parquet reader (`uncompressed`, `snappy`, `zstd`, `gzip`, `lz4`), projected column/RowGroup lazy slicing, Pandas `Index`/`MultiIndex` frozen columns, Footer min/max/null stats |
 | **Pickle** | `.pkl`, `.pickle`, `.pk`, `.gz`, `.zst` | Pure-Rust Pickle Protocol `0–5` VM + NumPy `1.x/2.x` + Pandas `1.x–3.0` (`DataFrame`, `Series`, `BlockManager`, `MultiIndex`, `Categorical`, `ArrowExtensionArray`, nullable masks), lazy disk-backed NumPy blocks, safe read-only fallback for unknown Python classes |
+| **NumPy** | `.npy`, `.npz`, `.gz`, `.zst` | Native `.npy` (v1/v2/v3, C/Fortran order, 1D/2D/3D tensor slicing, structured compound dtypes, pickled `\|O` arrays) and `.npz` (ZIP/ZIP64 central directory, Zero-RAM uncompressed seek & lazy per-array DEFLATE decompression) |
 | **HDF5** | `.h5`, `.hdf5` | Statically linked `libhdf5 2.2.0` with built-in `zlib`, `blosc`, `lzf`, and `zstd` filters; supports 1D/2D matrices, 1D `Compound` Tick structs, and interactive 3D tensor axis slicing |
 | **WonderTrader DSB** | `.dsb`, `.dmb` (+ `.gz`/`.zst`) | Native binary decoder for WonderTrader K-Line (`WTSBarStruct`), 10-level Tick (`WTSTickStruct` with `DBL_MAX` cleaning), and L2 Order Queue / Order Detail / Transaction structs, streaming Zstd decompression + zero-RAM uncompressed seek |
 
@@ -113,7 +114,7 @@ qpeek/
     ├── qpeek-core/           # DataSource trait, Zero-Hold I/O, formatters, streaming downsamplers, worker
     ├── qpeek-csv/            # SIMD-indexed CSV / TSV / TXT engine (CJK / UTF-8 / UTF-16)
     ├── qpeek-parquet/        # Pure-Rust Parquet / Arrow engine
-    ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy / Pandas reconstructor
+    ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy (.npy/.npz) & Pandas reconstructor
     ├── qpeek-hdf5/           # Static libhdf5 engine (zlib + blosc + lzf + zstd)
     ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
     └── qpeek-app/            # GPUI native desktop UI (Explorer, Tabs, Table, Chart, Schema)

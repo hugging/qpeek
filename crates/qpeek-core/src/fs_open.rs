@@ -13,6 +13,7 @@ pub enum FileFormat {
     Hdf5,
     Parquet,
     Pickle,
+    Numpy,
     Csv,
     Dsb,
 }
@@ -23,6 +24,7 @@ impl FileFormat {
             Self::Hdf5 => "HDF5",
             Self::Parquet => "Parquet",
             Self::Pickle => "Pickle",
+            Self::Numpy => "NumPy",
             Self::Csv => "CSV/TXT",
             Self::Dsb => "DSB",
         }
@@ -33,28 +35,32 @@ impl FileFormat {
             Self::Hdf5 => "H5",
             Self::Parquet => "PQ",
             Self::Pickle => "PKL",
+            Self::Numpy => "NPY",
             Self::Csv => "CSV",
             Self::Dsb => "DSB",
         }
     }
 
-    /// Context-aware short badge distinguishing `.csv`, `.tsv`, and `.txt` files.
+    /// Context-aware short badge distinguishing `.csv`/`.tsv`/`.txt` and `.npy`/`.npz` files.
     pub fn badge_for_path(self, path: &Path) -> &'static str {
-        if self != Self::Csv {
+        if !matches!(self, Self::Csv | Self::Numpy) {
             return self.short_badge();
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            return "CSV";
+            return self.short_badge();
         };
         let lower = name.to_ascii_lowercase();
         let stem = lower
             .strip_suffix(".gz")
             .or_else(|| lower.strip_suffix(".zst"))
             .unwrap_or(&lower);
-        match stem.rsplit_once('.').map(|(_, ext)| ext) {
-            Some("txt") => "TXT",
-            Some("tsv") => "TSV",
-            _ => "CSV",
+        match (self, stem.rsplit_once('.').map(|(_, ext)| ext)) {
+            (Self::Csv, Some("txt")) => "TXT",
+            (Self::Csv, Some("tsv")) => "TSV",
+            (Self::Csv, _) => "CSV",
+            (Self::Numpy, Some("npz")) => "NPZ",
+            (Self::Numpy, _) => "NPY",
+            _ => self.short_badge(),
         }
     }
 }
@@ -111,7 +117,7 @@ impl FileStamp {
 }
 
 /// Inspects file name extensions to determine if `qpeek` supports the file.
-/// Supports `.csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pickle / .pk / .h5 / .hdf5 / .dsb / .dmb`
+/// Supports `.csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pickle / .pk / .npy / .npz / .h5 / .hdf5 / .dsb / .dmb`
 /// and their `.gz / .zst` variants.
 pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
     let file_name = path.file_name()?.to_str()?;
@@ -130,6 +136,7 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
         "csv" | "tsv" | "txt" => FileFormat::Csv,
         "parquet" | "parq" | "pq" => FileFormat::Parquet,
         "pkl" | "pickle" | "pk" => FileFormat::Pickle,
+        "npy" | "npz" => FileFormat::Numpy,
         "h5" | "hdf5" => FileFormat::Hdf5,
         "dsb" | "dmb" => FileFormat::Dsb,
         _ => return None,
@@ -357,6 +364,37 @@ mod tests {
                 format: FileFormat::Csv,
                 compression: CompressionKind::Zstd
             })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("factors.npy")),
+            Some(DetectedFileKind {
+                format: FileFormat::Numpy,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("bundle.npz")),
+            Some(DetectedFileKind {
+                format: FileFormat::Numpy,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("weights.npy.zst")),
+            Some(DetectedFileKind {
+                format: FileFormat::Numpy,
+                compression: CompressionKind::Zstd
+            })
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("bundle.npz"),
+                DetectedFileKind {
+                    format: FileFormat::Numpy,
+                    compression: CompressionKind::None
+                }
+            ),
+            "NPZ"
         );
         assert_eq!(
             detect_supported_file(Path::new("IM2612.dsb")),

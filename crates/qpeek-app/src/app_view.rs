@@ -336,7 +336,7 @@ impl QpeekWorkspaceView {
         let prompt_msg = if directories {
             "Open Quant Workspace Folder"
         } else {
-            "Open Data File (.csv, .tsv, .txt, .parquet, .parq, .pq, .pkl, .pickle, .pk, .h5, .hdf5, .dsb)"
+            "Open Data File (.csv, .tsv, .txt, .parquet, .parq, .pq, .pkl, .pickle, .pk, .npy, .npz, .h5, .hdf5, .dsb)"
         };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
@@ -1401,6 +1401,7 @@ impl QpeekWorkspaceView {
                     .child("• CSV / TXT (.csv, .tsv, .txt, .gz, .zst)")
                     .child("• Parquet (.parquet, .parq, .pq)")
                     .child("• Pickle (.pkl, .pickle, .pk, .gz, .zst)")
+                    .child("• NumPy (.npy, .npz, .gz, .zst)")
                     .child("• HDF5 (.h5, .hdf5)")
                     .child("• WonderTrader DSB (.dsb, .dmb)")
                     .into_any_element()
@@ -1739,7 +1740,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_sm()
                             .text_color(fg_muted)
-                            .child("Drag & drop .csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pk / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
+                            .child("Drag & drop .csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pk / .npy / .npz / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
                     )
                     .child(
                         div()
@@ -1778,7 +1779,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child("All 5 Engines Ready: SIMD CSV / TXT (CJK/UTF-8/UTF-16) · Parquet (.parquet, .parq, .pq · 5 codecs) · Pure-Rust Pickle · HDF5 (Static zlib+blosc+lzf+zstd) · WonderTrader DSB (K-Line/Tick/L2)"),
+                            .child("All 6 Engines Ready: SIMD CSV / TXT (CJK/UTF-8/UTF-16) · Parquet (.parquet, .parq, .pq · 5 codecs) · Pure-Rust Pickle · NumPy (.npy, .npz · 3D/Compound) · HDF5 (Static zlib+blosc+lzf+zstd) · WonderTrader DSB (K-Line/Tick/L2)"),
                     )
                     .child(
                         div()
@@ -2112,7 +2113,7 @@ impl QpeekWorkspaceView {
                             .text_xs()
                             .text_color(fg_muted)
                             .child(format!(
-                                "Engines: CSV / TXT · Parquet · Pickle · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
+                                "Engines: CSV / TXT · Parquet · Pickle · NumPy · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
                             )),
                     )
                     .child(
@@ -2436,6 +2437,14 @@ impl QpeekWorkspaceView {
                         .and_then(|m| m.storage_summary.clone())
                         .map(|s| format!("Pickle · {s}"))
                         .unwrap_or_else(|| "Pickle".to_string()),
+                    FileFormat::Numpy => {
+                        let tag = panel.address().format_badge();
+                        panel
+                            .meta()
+                            .and_then(|m| m.storage_summary.clone())
+                            .map(|s| format!("{tag} · {s}"))
+                            .unwrap_or_else(|| tag.to_string())
+                    }
                     FileFormat::Csv => {
                         let tag = panel.address().format_badge();
                         panel
@@ -2454,7 +2463,7 @@ impl QpeekWorkspaceView {
             }
             None => (
                 String::new(),
-                "CSV / TXT · Parquet · Pickle · HDF5 · WonderTrader DSB".to_string(),
+                "CSV / TXT · Parquet · Pickle · NumPy · HDF5 · WonderTrader DSB".to_string(),
             ),
         };
 

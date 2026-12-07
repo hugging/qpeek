@@ -1,8 +1,11 @@
+mod npy;
 mod numpy;
 mod pandas;
 #[cfg(test)]
 mod tests;
 mod vm;
+
+pub use npy::NumpyEngine;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read};
