@@ -19,12 +19,14 @@ pub use format::{
 };
 pub use fs_open::{
     badge_for_path, detect_supported_file, open_shared_readonly, read_bytes_unlocked,
-    scan_directory_shallow, CompressionKind, DetectedFileKind, FileFormat, FileStamp,
+    scan_directory_shallow, sniff_db_magic, CompressionKind, DbMagicKind, DetectedFileKind,
+    FileFormat, FileStamp,
 };
 pub use model::{
     CandleColorScheme, CellRef, ChartDataResult, ChartPoint, ChartSeriesKind, ChartSeriesRequest,
     ColumnData, ColumnRole, ColumnSchema, ColumnStats, CsvDelimiterChoice, CsvDialectInfo,
     CsvDialectOverride, CsvEncodingChoice, DataSource, DatasetAddress, DatasetMeta, KeyValueAttr,
-    LogicalType, OhlcvBar, Slice3DSpec, SliceRequest, TableSlice, TreeNode, TreeNodeKind,
+    LogicalType, OhlcvBar, Slice3DSpec, SliceRequest, SqliteCipherChoice, SqliteKeyConfig,
+    TableSlice, TreeNode, TreeNodeKind,
 };
 pub use worker::{EngineRegistry, IoWorkerHandle, WorkerRequest, WorkerResponse};

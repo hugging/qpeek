@@ -18,6 +18,7 @@ qpeek-hdf5.workspace = true
 qpeek-parquet.workspace = true
 qpeek-pickle.workspace = true
 qpeek-csv.workspace = true
+qpeek-sqlite.workspace = true
 qpeek-dsb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

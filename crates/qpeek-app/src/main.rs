@@ -24,6 +24,7 @@ use qpeek_dsb::DsbEngine;
 use qpeek_hdf5::{init_hdf5_runtime, Hdf5Engine};
 use qpeek_parquet::{ArrowEngine, ParquetEngine};
 use qpeek_pickle::{NumpyEngine, PickleEngine};
+use qpeek_sqlite::{sqlite_runtime_badge, SqliteEngine};
 
 // S2: Embed only the minimal Lucide/Window SVG icons actually referenced by gpui-component
 // (`TitleBar`, `Table`, `Input`, `Button`) so Fat LTO + `/OPT:REF` dead-strips ~1,810 unused SVGs.
@@ -62,6 +63,7 @@ fn build_engine_registry() -> EngineRegistry {
     registry.register(Arc::new(NumpyEngine::new()));
     registry.register(Arc::new(Hdf5Engine::new()));
     registry.register(Arc::new(DsbEngine::new()));
+    registry.register(Arc::new(SqliteEngine::new()));
     registry
 }
 
@@ -79,8 +81,9 @@ fn main() {
         match hdf5_info {
             Ok(info) => {
                 println!(
-                    "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
+                    "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
                     env!("CARGO_PKG_VERSION"),
+                    sqlite_runtime_badge(),
                     info.summary_badge()
                 );
                 if !(info.deflate && info.blosc && info.lzf && info.zstd) {

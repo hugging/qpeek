@@ -31,6 +31,7 @@ It compiles into a **single standalone executable** with **zero external runtime
 | **Arrow / Feather** | `.arrow`, `.arrows`, `.feather`, `.ipc`, `.ftr`, `.gz`, `.zst` | Pure-Rust Arrow IPC File (Feather v2) & IPC Stream reader (`uncompressed`, `zstd`, `lz4`), metadata-only batch indexing, projected column lazy slicing, Pandas metadata & streaming charts |
 | **Pickle** | `.pkl`, `.pickle`, `.pk`, `.gz`, `.zst` | Pure-Rust Pickle Protocol `0–5` VM + NumPy `1.x/2.x` + Pandas `1.x–3.0` (`DataFrame`, `Series`, `BlockManager`, `MultiIndex`, `Categorical`, `ArrowExtensionArray`, nullable masks), lazy disk-backed NumPy blocks, safe read-only fallback for unknown Python classes |
 | **NumPy** | `.npy`, `.npz`, `.gz`, `.zst` | Native `.npy` (v1/v2/v3, C/Fortran order, 1D/2D/3D tensor slicing, structured compound dtypes, pickled `\|O` arrays) and `.npz` (ZIP/ZIP64 central directory, Zero-RAM uncompressed seek & lazy per-array DEFLATE decompression) |
+| **SQLite** | `.sqlite`, `.sqlite3`, `.db3`, `.s3db`, `.sl3`, `.sqlitedb`, `.db` (+ `.gz`/`.zst`) | Pure-C statically compiled `SQLite3MultipleCiphers` (`SQLite 3.54.1`, zero OpenSSL) with automatic `.db` magic routing, Zero-Hold read-only WAL/immutable access, `O(log N)` `rowid` pagination, streaming charts, and in-memory multi-cipher unlock (`SQLCipher 1–4`, `ChaCha20/sqleet`, `wxSQLite3 AES-256/128`, `RC4`, `Ascon-128`) |
 | **HDF5** | `.h5`, `.hdf5` | Statically linked `libhdf5 2.2.0` with built-in `zlib`, `blosc`, `lzf`, and `zstd` filters; supports 1D/2D matrices, 1D `Compound` Tick structs, and interactive 3D tensor axis slicing |
 | **WonderTrader DSB** | `.dsb`, `.dmb` (+ `.gz`/`.zst`) | Native binary decoder for WonderTrader K-Line (`WTSBarStruct`), 10-level Tick (`WTSTickStruct` with `DBL_MAX` cleaning), and L2 Order Queue / Order Detail / Transaction structs, streaming Zstd decompression + zero-RAM uncompressed seek |
 
@@ -118,6 +119,7 @@ qpeek/
     ├── qpeek-csv/            # SIMD-indexed CSV / TSV / TXT & JSON / JSONL engine
     ├── qpeek-parquet/        # Pure-Rust Parquet & Arrow IPC / Feather v2 engine
     ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy (.npy/.npz) & Pandas reconstructor
+    ├── qpeek-sqlite/         # Pure-C SQLite3MultipleCiphers engine (Zero-Hold read-only + multi-cipher unlock)
     ├── qpeek-hdf5/           # Static libhdf5 engine (zlib + blosc + lzf + zstd)
     ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
     └── qpeek-app/            # GPUI native desktop UI (Explorer, Tabs, Table, Chart, Schema)
@@ -130,6 +132,7 @@ qpeek/
 - [DanielHauge/h5v](https://github.com/DanielHauge/h5v) — inspiration for static `hdf5-metno` and embedded HDF5 compression filter integration (with Zstandard filter registration following netCDF-C `H5Zzstd.c`).
 - [gpui-kit](https://github.com/longbridge/gpui-kit) / [GPUI](https://www.gpui.rs/) — GPU-accelerated native desktop UI framework.
 - [Apache Arrow / Parquet (`arrow-rs`)](https://github.com/apache/arrow-rs) & [hdf5-metno](https://github.com/metno/hdf5-rust) — Rust columnar and HDF5 ecosystem foundations.
+- [SQLite3MultipleCiphers](https://github.com/utelle/SQLite3MultipleCiphers) — pure-C SQLite encryption extension supporting SQLCipher, ChaCha20, wxSQLite3 AES, RC4, and Ascon-128.
 - [WonderTrader](https://github.com/wondertrader/wondertrader) — `.dsb` / `.dmb` binary market data format specification.
 
 ---

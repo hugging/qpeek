@@ -12,7 +12,7 @@ use crate::fs_open::{
 };
 use crate::model::{
     ChartDataResult, ChartSeriesRequest, DataSource, DatasetAddress, DatasetMeta, SliceRequest,
-    TableSlice, TreeNode,
+    SqliteKeyConfig, TableSlice, TreeNode,
 };
 
 /// Registry of format-specific engines (`Hdf5Engine`, `ParquetEngine`, `PickleEngine`).
@@ -89,6 +89,12 @@ pub enum WorkerRequest {
         query: String,
         format_opts: crate::format::FormatOptions,
     },
+    /// Supplies an in-memory password & cipher to unlock an encrypted database and inspect its tree.
+    UnlockDatabase {
+        request_id: u64,
+        path: PathBuf,
+        key: SqliteKeyConfig,
+    },
     Shutdown,
 }
 
@@ -101,6 +107,16 @@ pub enum WorkerResponse {
         result: Result<Vec<TreeNode>, String>,
     },
     FileInspected {
+        request_id: u64,
+        path: PathBuf,
+        result: Result<(FileStamp, Vec<TreeNode>), String>,
+    },
+    DatabaseLocked {
+        request_id: u64,
+        path: PathBuf,
+        message: String,
+    },
+    DatabaseUnlocked {
         request_id: u64,
         path: PathBuf,
         result: Result<(FileStamp, Vec<TreeNode>), String>,
@@ -209,17 +225,73 @@ fn run_worker_loop(
             }
 
             WorkerRequest::InspectFile { request_id, path } => {
+                match detect_supported_file(&path) {
+                    None => WorkerResponse::FileInspected {
+                        request_id,
+                        path: path.clone(),
+                        result: Err(QpeekError::UnsupportedFormat(path).to_string()),
+                    },
+                    Some(detected) => match registry.get(detected.format) {
+                        Some(engine) => match engine.inspect_file_tree(&path) {
+                            Ok(ok) => WorkerResponse::FileInspected {
+                                request_id,
+                                path,
+                                result: Ok(ok),
+                            },
+                            Err(QpeekError::EncryptedDatabase(locked_path)) => {
+                                WorkerResponse::DatabaseLocked {
+                                    request_id,
+                                    path: locked_path,
+                                    message: "Database is encrypted — enter password to unlock"
+                                        .to_string(),
+                                }
+                            }
+                            Err(e) => WorkerResponse::FileInspected {
+                                request_id,
+                                path,
+                                result: Err(e.to_string()),
+                            },
+                        },
+                        None => WorkerResponse::FileInspected {
+                            request_id,
+                            path,
+                            result: Err(format!(
+                                "No engine registered for format {}",
+                                detected.format.label()
+                            )),
+                        },
+                    },
+                }
+            }
+
+            WorkerRequest::UnlockDatabase {
+                request_id,
+                path,
+                key,
+            } => {
                 let result = match detect_supported_file(&path) {
                     None => Err(QpeekError::UnsupportedFormat(path.clone()).to_string()),
                     Some(detected) => match registry.get(detected.format) {
-                        Some(engine) => engine.inspect_file_tree(&path).map_err(|e| e.to_string()),
+                        Some(engine) => match engine.set_database_key(&path, Some(key)) {
+                            Ok(()) => match engine.inspect_file_tree(&path) {
+                                Ok(ok) => Ok(ok),
+                                Err(e) => {
+                                    let _ = engine.set_database_key(&path, None);
+                                    Err(e.to_string())
+                                }
+                            },
+                            Err(e) => {
+                                let _ = engine.set_database_key(&path, None);
+                                Err(e.to_string())
+                            }
+                        },
                         None => Err(format!(
                             "No engine registered for format {}",
                             detected.format.label()
                         )),
                     },
                 };
-                WorkerResponse::FileInspected {
+                WorkerResponse::DatabaseUnlocked {
                     request_id,
                     path,
                     result,
@@ -229,22 +301,35 @@ fn run_worker_loop(
             WorkerRequest::LoadDatasetMeta {
                 request_id,
                 address,
-            } => {
-                let result = match registry.get(address.format) {
-                    Some(engine) => engine
-                        .inspect_dataset_meta(&address)
-                        .map_err(|e| e.to_string()),
-                    None => Err(format!(
+            } => match registry.get(address.format) {
+                Some(engine) => match engine.inspect_dataset_meta(&address) {
+                    Ok(meta) => WorkerResponse::DatasetMetaLoaded {
+                        request_id,
+                        address,
+                        result: Ok(meta),
+                    },
+                    Err(QpeekError::EncryptedDatabase(locked_path)) => {
+                        WorkerResponse::DatabaseLocked {
+                            request_id,
+                            path: locked_path,
+                            message: "Database is encrypted — enter password to unlock".to_string(),
+                        }
+                    }
+                    Err(e) => WorkerResponse::DatasetMetaLoaded {
+                        request_id,
+                        address,
+                        result: Err(e.to_string()),
+                    },
+                },
+                None => WorkerResponse::DatasetMetaLoaded {
+                    request_id,
+                    address: address.clone(),
+                    result: Err(format!(
                         "No engine registered for format {}",
                         address.format.label()
                     )),
-                };
-                WorkerResponse::DatasetMetaLoaded {
-                    request_id,
-                    address,
-                    result,
-                }
-            }
+                },
+            },
 
             WorkerRequest::LoadTableSlice { request_id, slice } => {
                 let address = slice.address.clone();

@@ -9,15 +9,16 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::component::{Sizable as _, TitleBar};
+use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use qpeek_core::{
     CandleColorScheme, ChartSeriesRequest, CsvDelimiterChoice, CsvDialectOverride,
     CsvEncodingChoice, DatasetAddress, FileFormat, FileStamp, FormatOptions, IoWorkerHandle,
-    TreeNode, TreeNodeKind, WorkerRequest, WorkerResponse,
+    SqliteCipherChoice, SqliteKeyConfig, TreeNode, TreeNodeKind, WorkerRequest, WorkerResponse,
 };
 use qpeek_hdf5::Hdf5RuntimeInfo;
+use qpeek_sqlite::sqlite_runtime_badge;
 
 use crate::actions::{
     CloseActiveTab, CloseOverlay, CopySelection, GoToRowOrTime, OpenFiles, OpenFolder, PageDown,
@@ -44,6 +45,7 @@ enum ActiveOverlay {
     None,
     QuickSwitcher,
     GoToRowOrTime,
+    UnlockDatabase,
     About,
 }
 
@@ -144,6 +146,14 @@ pub struct QpeekWorkspaceView {
     overlay_input: Entity<InputState>,
     overlay_selected_idx: usize,
 
+    // Encrypted SQLite unlock modal state (in-memory only, never persisted)
+    unlock_target_path: Option<PathBuf>,
+    unlock_password_input: Entity<InputState>,
+    unlock_cipher: SqliteCipherChoice,
+    unlock_raw_hex: bool,
+    unlock_error: Option<String>,
+    unlock_busy: bool,
+
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _background_tasks: Vec<Task<()>>,
@@ -164,6 +174,7 @@ impl QpeekWorkspaceView {
         // 1. Zero-CPU event pump waking GPUI immediately when the background I/O worker responds.
         let worker_rx = worker.receiver().clone();
         let bg_exec = cx.background_executor().clone();
+        let pump_window = window.window_handle();
         let pump_task = cx.spawn(async move |view, cx| loop {
             let rx_clone = worker_rx.clone();
             let first = bg_exec.spawn(async move { rx_clone.recv().ok() }).await;
@@ -174,13 +185,15 @@ impl QpeekWorkspaceView {
             while let Ok(more) = worker_rx.try_recv() {
                 batch.push(more);
             }
-            let alive = view.update(cx, |this, cx| {
-                for resp in batch {
-                    this.handle_worker_response(resp, cx);
-                }
-                cx.notify();
+            let alive = pump_window.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    for resp in batch {
+                        this.handle_worker_response(resp, window, cx);
+                    }
+                    cx.notify();
+                })
             });
-            if alive.is_err() {
+            if alive.is_err() || matches!(alive, Ok(Err(_))) {
                 break;
             }
         });
@@ -223,6 +236,30 @@ impl QpeekWorkspaceView {
             }
         });
 
+        let unlock_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter database password (or hex key)...")
+                .masked(true)
+        });
+        let unlock_sub = cx.subscribe_in(
+            &unlock_password_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if this.unlock_error.is_some() {
+                        this.unlock_error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if this.active_overlay == ActiveOverlay::UnlockDatabase {
+                        this.submit_database_unlock(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let format_opts = FormatOptions {
             raw_mode: config.raw_mode,
             timezone: config.timezone,
@@ -262,8 +299,14 @@ impl QpeekWorkspaceView {
             csv_menu: ActiveCsvMenu::None,
             overlay_input,
             overlay_selected_idx: 0,
+            unlock_target_path: None,
+            unlock_password_input,
+            unlock_cipher: SqliteCipherChoice::Auto,
+            unlock_raw_hex: false,
+            unlock_error: None,
+            unlock_busy: false,
             focus_handle,
-            _subscriptions: vec![overlay_sub],
+            _subscriptions: vec![overlay_sub, unlock_sub],
             _background_tasks: vec![pump_task, stamp_task],
         };
 
@@ -348,7 +391,7 @@ impl QpeekWorkspaceView {
         let prompt_msg = if directories {
             "Open Quant Workspace Folder"
         } else {
-            "Open Data File (.csv, .tsv, .txt, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .h5, .dsb)"
+            "Open Data File (.csv, .tsv, .txt, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .sqlite, .db, .h5, .dsb)"
         };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
@@ -554,7 +597,12 @@ impl QpeekWorkspaceView {
         });
     }
 
-    fn handle_worker_response(&mut self, resp: WorkerResponse, cx: &mut Context<Self>) {
+    fn handle_worker_response(
+        &mut self,
+        resp: WorkerResponse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match resp {
             WorkerResponse::DirectoryScanned { dir, result, .. } => {
                 let dir_id = format!("dir:{}", dir.display());
@@ -590,6 +638,84 @@ impl QpeekWorkspaceView {
                     }
                     Err(err) => {
                         self.status_message = format!("Inspect error: {err}");
+                    }
+                }
+            }
+
+            WorkerResponse::DatabaseLocked { path, message, .. } => {
+                let file_id = format!("file:{}", path.display());
+                self.loading_ids.remove(&file_id);
+                for (key, panel) in &self.panels_by_key {
+                    if key.file_path == path && panel.read(cx).meta().is_none() {
+                        panel.update(cx, |p, cx| {
+                            p.apply_error(
+                                format!(
+                                    "{message}. Click the file in Explorer or press F5 to retry unlock."
+                                ),
+                                cx,
+                            );
+                        });
+                    }
+                }
+                self.open_unlock_modal(path, Some(message), window, cx);
+            }
+
+            WorkerResponse::DatabaseUnlocked { path, result, .. } => {
+                self.unlock_busy = false;
+                let file_id = format!("file:{}", path.display());
+                self.loading_ids.remove(&file_id);
+                match result {
+                    Ok((stamp, children)) => {
+                        self.unlock_password_input.update(cx, |inp, cx| {
+                            inp.set_value("", window, cx);
+                            inp.set_masked(true, window, cx);
+                        });
+                        self.unlock_target_path = None;
+                        self.unlock_error = None;
+                        if self.active_overlay == ActiveOverlay::UnlockDatabase {
+                            self.active_overlay = ActiveOverlay::None;
+                            self.focus_handle.focus(window, cx);
+                        }
+
+                        self.tracked_stamps.insert(path.clone(), stamp);
+                        self.modified_files.remove(&path);
+                        let count = children.len();
+                        set_file_children(&mut self.tree_roots, &path, children);
+                        self.expanded_ids.insert(file_id);
+
+                        let matching_panels: Vec<Entity<DatasetTabPanel>> = self
+                            .panels_by_key
+                            .iter()
+                            .filter(|(k, _)| k.file_path == path)
+                            .map(|(_, p)| p.clone())
+                            .collect();
+                        if matching_panels.is_empty() {
+                            self.open_dataset_tab(
+                                DatasetAddress::new(&path, FileFormat::Sqlite, "/"),
+                                true,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            for panel in matching_panels {
+                                let addr = panel.read(cx).address().clone();
+                                panel.update(cx, |p, cx| p.prepare_hot_reload(cx));
+                                self.dispatch_load_meta(addr);
+                            }
+                        }
+
+                        self.status_message = format!(
+                            "Unlocked '{}' ({count} object(s), 0 handles held)",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.unlock_target_path = Some(path);
+                        self.active_overlay = ActiveOverlay::UnlockDatabase;
+                        self.unlock_error = Some(err.clone());
+                        self.status_message = format!("Unlock failed: {err}");
+                        self.unlock_password_input
+                            .update(cx, |inp, cx| inp.focus(window, cx));
                     }
                 }
             }
@@ -974,11 +1100,88 @@ impl QpeekWorkspaceView {
         cx.notify();
     }
 
-    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_menu = self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
+    fn open_unlock_modal(
+        &mut self,
+        path: PathBuf,
+        message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_overlay == ActiveOverlay::UnlockDatabase
+            && self.unlock_target_path.as_ref() == Some(&path)
+        {
+            return;
+        }
         self.options_menu_open = false;
         self.help_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
+        self.active_overlay = ActiveOverlay::UnlockDatabase;
+        self.unlock_target_path = Some(path);
+        self.unlock_cipher = SqliteCipherChoice::Auto;
+        self.unlock_raw_hex = false;
+        self.unlock_error = None;
+        self.unlock_busy = false;
+        self.unlock_password_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.set_masked(true, window, cx);
+            inp.focus(window, cx);
+        });
+        if let Some(msg) = message {
+            self.status_message = msg;
+        }
+        cx.notify();
+    }
+
+    fn submit_database_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unlock_busy {
+            return;
+        }
+        let Some(path) = self.unlock_target_path.clone() else {
+            return;
+        };
+        let passphrase = self.unlock_password_input.read(cx).value().to_string();
+        if passphrase.is_empty() {
+            self.unlock_error = Some("Please enter a password or raw hex key.".to_string());
+            self.unlock_password_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.unlock_busy = true;
+        self.unlock_error = None;
+        let req_id = self.worker.allocate_request_id();
+        let _ = self.worker.send(WorkerRequest::UnlockDatabase {
+            request_id: req_id,
+            path: path.clone(),
+            key: SqliteKeyConfig {
+                passphrase,
+                cipher: self.unlock_cipher,
+                is_raw_hex: self.unlock_raw_hex,
+            },
+        });
+        self.status_message = format!(
+            "Unlocking '{}' ({})...",
+            path.display(),
+            self.unlock_cipher.label()
+        );
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_menu =
+            self.options_menu_open || self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
+        self.options_menu_open = false;
+        self.help_menu_open = false;
+        self.csv_menu = ActiveCsvMenu::None;
+        if self.active_overlay == ActiveOverlay::UnlockDatabase {
+            self.unlock_password_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+                inp.set_masked(true, window, cx);
+            });
+            self.unlock_target_path = None;
+            self.unlock_error = None;
+            self.unlock_busy = false;
+        }
         if self.active_overlay != ActiveOverlay::None || had_menu {
             self.active_overlay = ActiveOverlay::None;
             self.overlay_selected_idx = 0;
@@ -1031,6 +1234,9 @@ impl QpeekWorkspaceView {
             ActiveOverlay::None => {}
             ActiveOverlay::About => {
                 self.close_overlay(window, cx);
+            }
+            ActiveOverlay::UnlockDatabase => {
+                self.submit_database_unlock(window, cx);
             }
             ActiveOverlay::QuickSwitcher => {
                 let matches = self.quick_switcher_matches(cx);
@@ -1463,6 +1669,7 @@ impl QpeekWorkspaceView {
                     .child("• Arrow / Feather (.arrow, .arrows, .feather, .ipc, .ftr)")
                     .child("• Pickle (.pkl, .pickle, .pk, .gz, .zst)")
                     .child("• NumPy (.npy, .npz, .gz, .zst)")
+                    .child("• SQLite (.sqlite, .sqlite3, .db3, .db, .gz, .zst)")
                     .child("• HDF5 (.h5, .hdf5)")
                     .child("• WonderTrader DSB (.dsb, .dmb)")
                     .into_any_element()
@@ -1801,7 +2008,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_sm()
                             .text_color(fg_muted)
-                            .child("Drag & drop .csv / .txt / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
+                            .child("Drag & drop .csv / .txt / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .sqlite / .db / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
                     )
                     .child(
                         div()
@@ -1840,7 +2047,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child("All 8 Engines Ready: SIMD CSV / TXT · JSON / JSONL (Sparse Index + Tree) · Parquet (5 codecs) · Arrow / Feather v2 (ZSTD/LZ4) · Pure-Rust Pickle · NumPy (.npy/.npz) · Static HDF5 · WonderTrader DSB"),
+                            .child("All 9 Engines Ready: SIMD CSV / TXT · JSON / JSONL · Parquet (5 codecs) · Arrow / Feather v2 · Pure-Rust Pickle · NumPy (.npy/.npz) · SQLite (sqlite3mc) · Static HDF5 · WonderTrader DSB"),
                     )
                     .child(
                         div()
@@ -2073,11 +2280,261 @@ impl QpeekWorkspaceView {
                     .into_any_element()
             }
 
+            ActiveOverlay::UnlockDatabase => {
+                let target_name = self
+                    .unlock_target_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Encrypted Database")
+                    .to_string();
+                let target_full = self
+                    .unlock_target_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let cur_cipher = self.unlock_cipher;
+                let raw_hex = self.unlock_raw_hex;
+                let is_busy = self.unlock_busy;
+
+                div()
+                    .w(px(500.0))
+                    .rounded(px(10.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("Unlock Encrypted SQLite Database"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .bg(theme.primary.opacity(0.15))
+                                            .text_color(theme.primary)
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Read-Only"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(target_name),
+                            )
+                            .when(!target_full.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .truncate()
+                                        .child(target_full),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg_muted)
+                                            .child(if raw_hex {
+                                                "Raw Hex Key (without x'...' quotes)"
+                                            } else {
+                                                "Database Password / Passphrase"
+                                            }),
+                                    )
+                                    .child({
+                                        let btn = Button::new("unlock-raw-hex-toggle")
+                                            .xsmall()
+                                            .label(if raw_hex {
+                                                "Raw Hex: ON"
+                                            } else {
+                                                "Raw Hex Key"
+                                            })
+                                            .tooltip(
+                                                "Send key as raw hexadecimal bytes via PRAGMA key = \"x'...'\"",
+                                            );
+                                        let btn = if raw_hex {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, window, cx| {
+                                            this.unlock_raw_hex = !this.unlock_raw_hex;
+                                            this.unlock_error = None;
+                                            this.unlock_password_input
+                                                .update(cx, |inp, cx| inp.focus(window, cx));
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                Input::new(&self.unlock_password_input)
+                                    .small()
+                                    .mask_toggle(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg_muted)
+                                            .child("Cipher Profile"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .child(cur_cipher.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(SqliteCipherChoice::ALL.iter().enumerate().map(
+                                        |(ix, &choice)| {
+                                            let active = choice == cur_cipher;
+                                            let btn = Button::new(("unlock-cipher-opt", ix))
+                                                .xsmall()
+                                                .label(choice.short_label())
+                                                .tooltip(choice.label());
+                                            let btn = if active {
+                                                btn.primary()
+                                            } else {
+                                                btn.outline()
+                                            };
+                                            btn.on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.unlock_cipher = choice;
+                                                    this.unlock_error = None;
+                                                    this.unlock_password_input.update(
+                                                        cx,
+                                                        |inp, cx| inp.focus(window, cx),
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .when_some(self.unlock_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(gpui_kit::rgba(0xef44441a))
+                                .border_1()
+                                .border_color(gpui_kit::rgba(0xef444455))
+                                .text_xs()
+                                .text_color(rgb(0xef4444))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child("Session memory only · Never saved to disk"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("unlock-cancel-btn")
+                                            .outline()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_overlay(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("unlock-submit-btn")
+                                            .primary()
+                                            .small()
+                                            .disabled(is_busy)
+                                            .label(if is_busy {
+                                                "Unlocking..."
+                                            } else {
+                                                "Unlock"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_database_unlock(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
             ActiveOverlay::About => {
                 let hdf5_ver = match &self.hdf5_info {
                     Ok(info) => info.summary_badge(),
                     Err(_) => "libhdf5 static".to_string(),
                 };
+                let sqlite_ver = sqlite_runtime_badge();
 
                 div()
                     .w(px(460.0))
@@ -2174,7 +2631,7 @@ impl QpeekWorkspaceView {
                             .text_xs()
                             .text_color(fg_muted)
                             .child(format!(
-                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
+                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · {sqlite_ver} · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
                             )),
                     )
                     .child(
@@ -2807,7 +3264,7 @@ impl QpeekWorkspaceView {
                         .and_then(|m| m.storage_summary.clone())
                         .map(|s| format!("Pickle · {s}"))
                         .unwrap_or_else(|| "Pickle".to_string()),
-                    FileFormat::Numpy | FileFormat::Csv | FileFormat::Json => {
+                    FileFormat::Numpy | FileFormat::Csv | FileFormat::Json | FileFormat::Sqlite => {
                         let tag = panel.address().format_badge();
                         panel
                             .meta()
@@ -2825,7 +3282,7 @@ impl QpeekWorkspaceView {
             }
             None => (
                 String::new(),
-                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · HDF5 · WonderTrader DSB".to_string(),
+                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · SQLite · HDF5 · WonderTrader DSB".to_string(),
             ),
         };
 

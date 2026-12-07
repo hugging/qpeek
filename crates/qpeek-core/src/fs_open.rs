@@ -17,6 +17,7 @@ pub enum FileFormat {
     Numpy,
     Csv,
     Json,
+    Sqlite,
     Dsb,
 }
 
@@ -30,6 +31,7 @@ impl FileFormat {
             Self::Numpy => "NumPy",
             Self::Csv => "CSV/TXT",
             Self::Json => "JSON/JSONL",
+            Self::Sqlite => "SQLite",
             Self::Dsb => "DSB",
         }
     }
@@ -43,14 +45,18 @@ impl FileFormat {
             Self::Numpy => "NPY",
             Self::Csv => "CSV",
             Self::Json => "JSON",
+            Self::Sqlite => "SQL",
             Self::Dsb => "DSB",
         }
     }
 
     /// Context-aware short badge distinguishing `.csv`/`.tsv`/`.txt`, `.arrow`/`.feather`/`.ipc`,
-    /// `.json`/`.jsonl`/`.ndjson`, and `.npy`/`.npz` files.
+    /// `.json`/`.jsonl`/`.ndjson`, `.sqlite`/`.db`, and `.npy`/`.npz` files.
     pub fn badge_for_path(self, path: &Path) -> &'static str {
-        if !matches!(self, Self::Csv | Self::Numpy | Self::Arrow | Self::Json) {
+        if !matches!(
+            self,
+            Self::Csv | Self::Numpy | Self::Arrow | Self::Json | Self::Sqlite
+        ) {
             return self.short_badge();
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -71,11 +77,57 @@ impl FileFormat {
             (Self::Json, Some("jsonl")) => "JSONL",
             (Self::Json, Some("ndjson")) => "NDJSON",
             (Self::Json, _) => "JSON",
+            (Self::Sqlite, Some("db")) => "DB",
+            (Self::Sqlite, _) => "SQL",
             (Self::Numpy, Some("npz")) => "NPZ",
             (Self::Numpy, _) => "NPY",
             _ => self.short_badge(),
         }
     }
+}
+
+/// Result of inspecting the leading 16 magic bytes of a `.db` / SQLite database file (Zero-Hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbMagicKind {
+    /// Standard unencrypted SQLite3 header (`"SQLite format 3\0"` at bytes `0..16`).
+    SqlitePlain,
+    /// DuckDB storage header (`"DUCK"` at bytes `8..12` after 8-byte checksum).
+    DuckDb,
+    /// Empty 0-byte database file (valid newly-created empty SQLite database).
+    Empty,
+    /// Non-plaintext header (typically an encrypted SQLite / SQLCipher / ChaCha20 / AES database).
+    UnknownOrEncrypted,
+}
+
+/// Peeks the first 16 bytes of `path` with full Windows share mode and drops the OS handle immediately.
+/// Used to disambiguate `.db` files (SQLite plaintext vs DuckDB vs encrypted SQLite).
+pub fn sniff_db_magic(path: &Path) -> Option<DbMagicKind> {
+    use std::io::Read;
+
+    let mut file = open_shared_readonly(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        drop(file);
+        return Some(DbMagicKind::Empty);
+    }
+    let mut head = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    drop(file);
+
+    if filled >= 16 && &head[..16] == b"SQLite format 3\0" {
+        return Some(DbMagicKind::SqlitePlain);
+    }
+    if filled >= 12 && &head[8..12] == b"DUCK" {
+        return Some(DbMagicKind::DuckDb);
+    }
+    Some(DbMagicKind::UnknownOrEncrypted)
 }
 
 /// Optional outer stream compression wrapper (`.gz` / `.zst`).
@@ -129,8 +181,8 @@ impl FileStamp {
     }
 }
 
-/// Inspects file name extensions to determine if `qpeek` supports the file.
-/// Supports `.csv / .tsv / .txt / .json / .jsonl / .ndjson / .parquet / .parq / .pq / .arrow / .arrows / .feather / .ipc / .ftr / .pkl / .pickle / .pk / .npy / .npz / .h5 / .hdf5 / .dsb / .dmb`
+/// Inspects file name extensions (and magic headers for ambiguous `.db` files) to determine if `qpeek` supports the file.
+/// Supports `.csv / .tsv / .txt / .json / .jsonl / .ndjson / .parquet / .parq / .pq / .arrow / .arrows / .feather / .ipc / .ftr / .pkl / .pickle / .pk / .npy / .npz / .sqlite / .sqlite3 / .db3 / .s3db / .sl3 / .sqlitedb / .db / .h5 / .hdf5 / .dsb / .dmb`
 /// and their `.gz / .zst` variants.
 pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
     let file_name = path.file_name()?.to_str()?;
@@ -152,6 +204,7 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
         "arrow" | "arrows" | "feather" | "ipc" | "ftr" => FileFormat::Arrow,
         "pkl" | "pickle" | "pk" => FileFormat::Pickle,
         "npy" | "npz" => FileFormat::Numpy,
+        "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" | "db" => FileFormat::Sqlite,
         "h5" | "hdf5" => FileFormat::Hdf5,
         "dsb" | "dmb" => FileFormat::Dsb,
         _ => return None,
@@ -480,6 +533,43 @@ mod tests {
             ),
             "JSONL.gz"
         );
+        for sqlite_name in [
+            "quant.sqlite",
+            "ticks.sqlite3",
+            "bars.db3",
+            "factors.s3db",
+            "orders.sl3",
+            "fills.sqlitedb",
+            "market.db",
+        ] {
+            assert_eq!(
+                detect_supported_file(Path::new(sqlite_name)),
+                Some(DetectedFileKind {
+                    format: FileFormat::Sqlite,
+                    compression: CompressionKind::None
+                })
+            );
+        }
+        assert_eq!(
+            badge_for_path(
+                Path::new("market.db"),
+                DetectedFileKind {
+                    format: FileFormat::Sqlite,
+                    compression: CompressionKind::None
+                }
+            ),
+            "DB"
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("quant.sqlite3"),
+                DetectedFileKind {
+                    format: FileFormat::Sqlite,
+                    compression: CompressionKind::None
+                }
+            ),
+            "SQL"
+        );
         assert_eq!(
             detect_supported_file(Path::new("IM2612.dsb")),
             Some(DetectedFileKind {
@@ -513,5 +603,27 @@ mod tests {
         let (stamp, bytes) = read_bytes_unlocked(&path).expect("read unlocked");
         assert_eq!(bytes, b"updated_payload_from_python");
         assert_eq!(stamp.size_bytes, bytes.len() as u64);
+    }
+
+    #[test]
+    fn sniffs_db_magic_for_sqlite_duckdb_and_encrypted_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let sqlite_p = dir.path().join("plain.db");
+        fs::write(&sqlite_p, b"SQLite format 3\0rest_of_page").unwrap();
+        assert_eq!(sniff_db_magic(&sqlite_p), Some(DbMagicKind::SqlitePlain));
+
+        let duck_p = dir.path().join("duck.db");
+        let mut duck_hdr = [0u8; 32];
+        duck_hdr[8..12].copy_from_slice(b"DUCK");
+        fs::write(&duck_p, duck_hdr).unwrap();
+        assert_eq!(sniff_db_magic(&duck_p), Some(DbMagicKind::DuckDb));
+
+        let enc_p = dir.path().join("encrypted.db");
+        fs::write(&enc_p, [0xA7u8; 64]).unwrap();
+        assert_eq!(
+            sniff_db_magic(&enc_p),
+            Some(DbMagicKind::UnknownOrEncrypted)
+        );
     }
 }

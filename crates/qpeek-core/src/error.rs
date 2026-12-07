@@ -25,6 +25,9 @@ pub enum QpeekError {
     #[error("Invalid slice request: {0}")]
     InvalidSlice(String),
 
+    #[error("Encrypted database requires password: '{0}'")]
+    EncryptedDatabase(PathBuf),
+
     #[error("{0} is not yet implemented in this step")]
     NotImplemented(&'static str),
 }

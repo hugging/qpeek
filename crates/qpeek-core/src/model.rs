@@ -500,6 +500,69 @@ pub struct TableSlice {
     pub columns: Vec<ColumnData>,
 }
 
+/// Cipher selection for encrypted SQLite databases (`SQLite3MultipleCiphers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SqliteCipherChoice {
+    /// Automatically probes SQLCipher v4, ChaCha20 (sqleet), wxSQLite3 AES-256/128,
+    /// SQLCipher v3/v2/v1, RC4, and Ascon-128.
+    #[default]
+    Auto,
+    SqlCipher4,
+    SqlCipher3,
+    ChaCha20,
+    Aes256Cbc,
+    Aes128Cbc,
+    Rc4,
+    Ascon128,
+}
+
+impl SqliteCipherChoice {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::SqlCipher4,
+        Self::SqlCipher3,
+        Self::ChaCha20,
+        Self::Aes256Cbc,
+        Self::Aes128Cbc,
+        Self::Rc4,
+        Self::Ascon128,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto Detect",
+            Self::SqlCipher4 => "SQLCipher v4",
+            Self::SqlCipher3 => "SQLCipher v3",
+            Self::ChaCha20 => "ChaCha20 (sqleet)",
+            Self::Aes256Cbc => "AES-256 CBC",
+            Self::Aes128Cbc => "AES-128 CBC",
+            Self::Rc4 => "RC4 (System.Data.SQLite)",
+            Self::Ascon128 => "Ascon-128",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::SqlCipher4 => "SQLCipher 4",
+            Self::SqlCipher3 => "SQLCipher 3",
+            Self::ChaCha20 => "ChaCha20",
+            Self::Aes256Cbc => "AES-256",
+            Self::Aes128Cbc => "AES-128",
+            Self::Rc4 => "RC4",
+            Self::Ascon128 => "Ascon-128",
+        }
+    }
+}
+
+/// In-memory decryption key supplied by the user for an encrypted SQLite database (never persisted to disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteKeyConfig {
+    pub passphrase: String,
+    pub cipher: SqliteCipherChoice,
+    pub is_raw_hex: bool,
+}
+
 /// Candlestick up/down color convention (default: China market Red-Up / Green-Down).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CandleColorScheme {
@@ -594,4 +657,13 @@ pub trait DataSource: Send + Sync {
 
     /// Purges any in-memory caches (called on `F5` / `Ctrl+R` hot reload).
     fn invalidate_cache(&self, _path: Option<&std::path::Path>) {}
+
+    /// Supplies or clears an in-memory decryption credential for an encrypted database file.
+    fn set_database_key(
+        &self,
+        _path: &std::path::Path,
+        _key: Option<SqliteKeyConfig>,
+    ) -> QpeekResult<()> {
+        Ok(())
+    }
 }

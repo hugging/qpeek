@@ -1,0 +1,18 @@
+[package]
+name = "qpeek-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+flate2.workspace = true
+qpeek-core.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+cc = "1"
+sqlite3mc-src = "207.1"
+
+[dev-dependencies]
+tempfile = "3"

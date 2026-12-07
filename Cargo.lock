@@ -5110,7 +5110,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-app"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "embed-resource",
  "gpui-kit",
@@ -5120,13 +5120,14 @@ dependencies = [
  "qpeek-hdf5",
  "qpeek-parquet",
  "qpeek-pickle",
+ "qpeek-sqlite",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "qpeek-core"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "crossbeam-channel",
  "encoding_rs",
@@ -5137,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-csv"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -5150,7 +5151,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-dsb"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "flate2",
  "qpeek-core",
@@ -5160,7 +5161,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-hdf5"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "cc",
  "encoding_rs",
@@ -5174,7 +5175,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-parquet"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -5190,13 +5191,25 @@ dependencies = [
 
 [[package]]
 name = "qpeek-pickle"
-version = "0.4.20261207"
+version = "0.5.20261207"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "flate2",
  "qpeek-core",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
+name = "qpeek-sqlite"
+version = "0.5.20261207"
+dependencies = [
+ "cc",
+ "flate2",
+ "qpeek-core",
+ "sqlite3mc-src",
  "tempfile",
  "zstd",
 ]
@@ -6318,6 +6331,12 @@ checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.13.2",
 ]
+
+[[package]]
+name = "sqlite3mc-src"
+version = "207.1.0+sqlite3mc-2.7.1-sqlite-3.54.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cd0a167580dee96e15ecb53f14ee555fa29ecb391042e7e3fca86af43d6ceaa"
 
 [[package]]
 name = "stable_deref_trait"
