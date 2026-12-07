@@ -5,6 +5,7 @@ mod app_view;
 mod chart_view;
 mod config;
 mod dataset_panel;
+mod file_assoc;
 mod hybrid_tree;
 mod quick_nav;
 mod schema_view;
@@ -21,6 +22,7 @@ use gpui_kit::*;
 use qpeek_core::{EngineRegistry, IoWorkerHandle};
 use qpeek_csv::{CsvEngine, JsonEngine};
 use qpeek_dsb::DsbEngine;
+use qpeek_duckdb::{duckdb_runtime_badge, DuckDbEngine};
 use qpeek_hdf5::{init_hdf5_runtime, Hdf5Engine};
 use qpeek_parquet::{ArrowEngine, ParquetEngine};
 use qpeek_pickle::{NumpyEngine, PickleEngine};
@@ -64,6 +66,7 @@ fn build_engine_registry() -> EngineRegistry {
     registry.register(Arc::new(Hdf5Engine::new()));
     registry.register(Arc::new(DsbEngine::new()));
     registry.register(Arc::new(SqliteEngine::new()));
+    registry.register(Arc::new(DuckDbEngine::new()));
     registry
 }
 
@@ -75,15 +78,45 @@ fn main() {
         return;
     }
 
+    if raw_args.iter().any(|a| a == "--register-assoc") {
+        let groups = file_assoc::recommended_group_ids();
+        match file_assoc::apply_associations(&groups) {
+            Ok(count) => {
+                println!(
+                    "Registered {count} recommended quant file extensions in HKCU\\Software\\Classes."
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed to register file associations: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if raw_args.iter().any(|a| a == "--unregister-assoc") {
+        match file_assoc::unregister_all_associations() {
+            Ok(()) => {
+                println!("Removed all qpeek file associations from HKCU\\Software\\Classes.");
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed to unregister file associations: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let hdf5_info = init_hdf5_runtime().map_err(|e| e.to_string());
 
     if raw_args.iter().any(|a| a == "--check-runtime") {
         match hdf5_info {
             Ok(info) => {
                 println!(
-                    "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
+                    "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + {} + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
                     env!("CARGO_PKG_VERSION"),
                     sqlite_runtime_badge(),
+                    duckdb_runtime_badge(),
                     info.summary_badge()
                 );
                 if !(info.deflate && info.blosc && info.lzf && info.zstd) {

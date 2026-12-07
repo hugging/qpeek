@@ -17,6 +17,7 @@ use qpeek_core::{
     CsvEncodingChoice, DatasetAddress, FileFormat, FileStamp, FormatOptions, IoWorkerHandle,
     SqliteCipherChoice, SqliteKeyConfig, TreeNode, TreeNodeKind, WorkerRequest, WorkerResponse,
 };
+use qpeek_duckdb::duckdb_runtime_badge;
 use qpeek_hdf5::Hdf5RuntimeInfo;
 use qpeek_sqlite::sqlite_runtime_badge;
 
@@ -30,6 +31,7 @@ use crate::config::{
     MIN_HEATMAP_INTENSITY,
 };
 use crate::dataset_panel::{make_page_request_callback, DatasetTabPanel, WorkspaceViewTab};
+use crate::file_assoc::{self, AssocStatus, ASSOC_GROUPS};
 use crate::table_view::TableHeatmapConfig;
 use crate::hybrid_tree::{
     find_node, flatten_tree, openable_address_for_node, set_directory_children, set_file_children,
@@ -46,6 +48,7 @@ enum ActiveOverlay {
     QuickSwitcher,
     GoToRowOrTime,
     UnlockDatabase,
+    FileAssociations,
     About,
 }
 
@@ -153,6 +156,11 @@ pub struct QpeekWorkspaceView {
     unlock_raw_hex: bool,
     unlock_error: Option<String>,
     unlock_busy: bool,
+
+    // Windows HKCU File Associations modal state
+    assoc_status: Option<AssocStatus>,
+    assoc_selected_groups: HashSet<&'static str>,
+    assoc_feedback: Option<(bool, String)>,
 
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -305,6 +313,9 @@ impl QpeekWorkspaceView {
             unlock_raw_hex: false,
             unlock_error: None,
             unlock_busy: false,
+            assoc_status: None,
+            assoc_selected_groups: file_assoc::recommended_group_ids(),
+            assoc_feedback: None,
             focus_handle,
             _subscriptions: vec![overlay_sub, unlock_sub],
             _background_tasks: vec![pump_task, stamp_task],
@@ -391,7 +402,7 @@ impl QpeekWorkspaceView {
         let prompt_msg = if directories {
             "Open Quant Workspace Folder"
         } else {
-            "Open Data File (.csv, .tsv, .txt, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .sqlite, .db, .h5, .dsb)"
+            "Open Data File (.csv, .tsv, .txt, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .sqlite, .duckdb, .ddb, .db, .h5, .dsb)"
         };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
@@ -1167,6 +1178,68 @@ impl QpeekWorkspaceView {
         cx.notify();
     }
 
+    fn open_file_associations_modal(&mut self, cx: &mut Context<Self>) {
+        self.options_menu_open = false;
+        self.help_menu_open = false;
+        self.csv_menu = ActiveCsvMenu::None;
+        let status = file_assoc::inspect_associations();
+        self.assoc_selected_groups = status.initial_selected_groups();
+        self.assoc_status = Some(status);
+        self.assoc_feedback = None;
+        self.active_overlay = ActiveOverlay::FileAssociations;
+        cx.notify();
+    }
+
+    fn apply_file_associations(&mut self, cx: &mut Context<Self>) {
+        match file_assoc::apply_associations(&self.assoc_selected_groups) {
+            Ok(0) => {
+                let status = file_assoc::inspect_associations();
+                self.assoc_status = Some(status);
+                self.assoc_feedback = Some((
+                    false,
+                    "All qpeek file associations removed from HKCU\\Software\\Classes.".to_string(),
+                ));
+                self.status_message = "Cleared Windows file associations (HKCU)".to_string();
+            }
+            Ok(count) => {
+                let status = file_assoc::inspect_associations();
+                self.assoc_status = Some(status);
+                self.assoc_feedback = Some((
+                    false,
+                    format!(
+                        "Registered {count} extension(s) in HKCU\\Software\\Classes (no admin required) and refreshed Explorer."
+                    ),
+                ));
+                self.status_message = format!("Registered {count} Windows file association(s) (HKCU)");
+            }
+            Err(err) => {
+                self.assoc_feedback = Some((true, err.clone()));
+                self.status_message = format!("File association error: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn unregister_file_associations(&mut self, cx: &mut Context<Self>) {
+        match file_assoc::unregister_all_associations() {
+            Ok(()) => {
+                let status = file_assoc::inspect_associations();
+                self.assoc_selected_groups.clear();
+                self.assoc_status = Some(status);
+                self.assoc_feedback = Some((
+                    false,
+                    "Unregistered all qpeek file associations and ProgID keys cleanly.".to_string(),
+                ));
+                self.status_message = "Unregistered all Windows file associations (HKCU)".to_string();
+            }
+            Err(err) => {
+                self.assoc_feedback = Some((true, err.clone()));
+                self.status_message = format!("Unregister error: {err}");
+            }
+        }
+        cx.notify();
+    }
+
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_menu =
             self.options_menu_open || self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
@@ -1232,7 +1305,7 @@ impl QpeekWorkspaceView {
     fn confirm_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_overlay {
             ActiveOverlay::None => {}
-            ActiveOverlay::About => {
+            ActiveOverlay::About | ActiveOverlay::FileAssociations => {
                 self.close_overlay(window, cx);
             }
             ActiveOverlay::UnlockDatabase => {
@@ -1670,6 +1743,7 @@ impl QpeekWorkspaceView {
                     .child("• Pickle (.pkl, .pickle, .pk, .gz, .zst)")
                     .child("• NumPy (.npy, .npz, .gz, .zst)")
                     .child("• SQLite (.sqlite, .sqlite3, .db3, .db, .gz, .zst)")
+                    .child("• DuckDB (.duckdb, .ddb, .db · plugins\\duckdb.dll)")
                     .child("• HDF5 (.h5, .hdf5)")
                     .child("• WonderTrader DSB (.dsb, .dmb)")
                     .into_any_element()
@@ -2008,7 +2082,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_sm()
                             .text_color(fg_muted)
-                            .child("Drag & drop .csv / .txt / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .sqlite / .db / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
+                            .child("Drag & drop .csv / .txt / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .sqlite / .duckdb / .ddb / .db / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
                     )
                     .child(
                         div()
@@ -2047,7 +2121,11 @@ impl QpeekWorkspaceView {
                         div()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child("All 9 Engines Ready: SIMD CSV / TXT · JSON / JSONL · Parquet (5 codecs) · Arrow / Feather v2 · Pure-Rust Pickle · NumPy (.npy/.npz) · SQLite (sqlite3mc) · Static HDF5 · WonderTrader DSB"),
+                            .child(format!(
+                                "All 10 Engines Ready: CSV/TXT · JSON/JSONL · Parquet · Arrow/Feather · Pickle · NumPy · {} · {} · Static HDF5 · WonderTrader DSB",
+                                sqlite_runtime_badge(),
+                                duckdb_runtime_badge(),
+                            )),
                     )
                     .child(
                         div()
@@ -2529,12 +2607,377 @@ impl QpeekWorkspaceView {
                     .into_any_element()
             }
 
+            ActiveOverlay::FileAssociations => {
+                let status = self
+                    .assoc_status
+                    .clone()
+                    .unwrap_or_else(file_assoc::inspect_associations);
+                let selected_exts = file_assoc::extensions_for_groups(&self.assoc_selected_groups);
+                let has_mismatch = status.has_path_mismatch();
+                let reg_count = status.registered_extensions.len();
+                let status_line = if has_mismatch {
+                    format!(
+                        "Registered path moved ({}) — click Apply to update",
+                        status
+                            .registered_exe
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                } else if reg_count > 0 {
+                    format!("Active in HKCU · {reg_count} extension(s) registered")
+                } else {
+                    "Not registered yet · Recommended quant formats pre-selected".to_string()
+                };
+
+                div()
+                    .w(px(620.0))
+                    .max_h(px(620.0))
+                    .rounded(px(10.0))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("Windows File Associations (Default Open-With)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .bg(theme.primary.opacity(0.15))
+                                            .text_color(theme.primary)
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("HKCU · No Admin"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .truncate()
+                                    .child(format!("Exe: {}", status.current_exe.display())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if has_mismatch {
+                                        rgb(0xf59e0b).into()
+                                    } else if reg_count > 0 {
+                                        theme.primary
+                                    } else {
+                                        fg_muted
+                                    })
+                                    .child(status_line),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("assoc-sel-rec")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Recommended")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.assoc_selected_groups =
+                                                    file_assoc::recommended_group_ids();
+                                                this.assoc_feedback = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-sel-all")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Select All")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.assoc_selected_groups =
+                                                    file_assoc::all_group_ids();
+                                                this.assoc_feedback = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-sel-clear")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.assoc_selected_groups.clear();
+                                                this.assoc_feedback = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child(format!(
+                                        "{}/{} groups · {} extensions",
+                                        self.assoc_selected_groups.len(),
+                                        ASSOC_GROUPS.len(),
+                                        selected_exts.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("file-assoc-groups-scroll")
+                            .max_h(px(330.0))
+                            .overflow_y_scroll()
+                            .pr_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(ASSOC_GROUPS.iter().enumerate().map(|(ix, group)| {
+                                let checked = self.assoc_selected_groups.contains(group.id);
+                                let already_reg = group
+                                    .extensions
+                                    .iter()
+                                    .all(|ext| status.registered_extensions.contains(*ext));
+                                let group_id = group.id;
+                                let ext_text = group.extensions.join("  ");
+                                div()
+                                    .id(("assoc-group-row", ix))
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if checked {
+                                        theme.primary.opacity(0.6)
+                                    } else {
+                                        border
+                                    })
+                                    .bg(if checked {
+                                        theme.primary.opacity(0.08)
+                                    } else {
+                                        theme.secondary.opacity(0.45)
+                                    })
+                                    .hover(|s| s.bg(theme.list_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.assoc_selected_groups.remove(group_id) {
+                                            this.assoc_selected_groups.insert(group_id);
+                                        }
+                                        this.assoc_feedback = None;
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .text_sm()
+                                                    .text_color(if checked {
+                                                        theme.primary
+                                                    } else {
+                                                        fg_muted
+                                                    })
+                                                    .child(if checked { "☑" } else { "☐" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(fg)
+                                                                    .child(group.label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(fg_muted)
+                                                                    .child(group.note),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font.clone())
+                                                            .text_xs()
+                                                            .text_color(if checked {
+                                                                theme.primary
+                                                            } else {
+                                                                fg_muted
+                                                            })
+                                                            .truncate()
+                                                            .child(ext_text),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(already_reg, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(3.0))
+                                                .bg(theme.secondary)
+                                                .font_family(mono_font.clone())
+                                                .text_xs()
+                                                .text_color(fg_muted)
+                                                .flex_shrink_0()
+                                                .child("Bound"),
+                                        )
+                                    })
+                            })),
+                    )
+                    .when_some(self.assoc_feedback.clone(), |el, (is_err, msg)| {
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(if is_err {
+                                    gpui_kit::rgba(0xef44441a)
+                                } else {
+                                    gpui_kit::rgba(0x22c55e1a)
+                                })
+                                .border_1()
+                                .border_color(if is_err {
+                                    gpui_kit::rgba(0xef444455)
+                                } else {
+                                    gpui_kit::rgba(0x22c55e55)
+                                })
+                                .text_xs()
+                                .text_color(if is_err {
+                                    rgb(0xef4444)
+                                } else {
+                                    rgb(0x22c55e)
+                                })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("assoc-win-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Windows Default Apps")
+                                            .tooltip(
+                                                "Open Windows Settings -> Default Apps for protected extensions",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Err(err) =
+                                                    file_assoc::open_system_default_apps()
+                                                {
+                                                    this.assoc_feedback = Some((true, err));
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-unregister-all")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Unregister All")
+                                            .tooltip(
+                                                "Cleanly remove all qpeek entries from HKCU\\Software\\Classes",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.unregister_file_associations(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("assoc-close-btn")
+                                            .outline()
+                                            .small()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_overlay(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("assoc-apply-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Apply Associations")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_file_associations(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
             ActiveOverlay::About => {
                 let hdf5_ver = match &self.hdf5_info {
                     Ok(info) => info.summary_badge(),
                     Err(_) => "libhdf5 static".to_string(),
                 };
                 let sqlite_ver = sqlite_runtime_badge();
+                let duckdb_ver = duckdb_runtime_badge();
 
                 div()
                     .w(px(460.0))
@@ -2631,7 +3074,7 @@ impl QpeekWorkspaceView {
                             .text_xs()
                             .text_color(fg_muted)
                             .child(format!(
-                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · {sqlite_ver} · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
+                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · {sqlite_ver} · {duckdb_ver} · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
                             )),
                     )
                     .child(
@@ -2995,6 +3438,26 @@ impl QpeekWorkspaceView {
                                         )
                                         .child(if is_selected { "✓" } else { "" })
                                 })),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(border).my_0p5())
+                        .child(
+                            div()
+                                .id("options-file-associations")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |s| s.bg(list_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_file_associations_modal(cx);
+                                }))
+                                .child("File Associations...")
+                                .child(div().text_color(fg_muted).child("Win HKCU")),
                         ),
                 )
                 .into_any_element(),
@@ -3264,7 +3727,11 @@ impl QpeekWorkspaceView {
                         .and_then(|m| m.storage_summary.clone())
                         .map(|s| format!("Pickle · {s}"))
                         .unwrap_or_else(|| "Pickle".to_string()),
-                    FileFormat::Numpy | FileFormat::Csv | FileFormat::Json | FileFormat::Sqlite => {
+                    FileFormat::Numpy
+                    | FileFormat::Csv
+                    | FileFormat::Json
+                    | FileFormat::Sqlite
+                    | FileFormat::DuckDb => {
                         let tag = panel.address().format_badge();
                         panel
                             .meta()
@@ -3282,7 +3749,7 @@ impl QpeekWorkspaceView {
             }
             None => (
                 String::new(),
-                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · SQLite · HDF5 · WonderTrader DSB".to_string(),
+                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · SQLite · DuckDB · HDF5 · WonderTrader DSB".to_string(),
             ),
         };
 

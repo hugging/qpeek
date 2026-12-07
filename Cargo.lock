@@ -5110,13 +5110,14 @@ dependencies = [
 
 [[package]]
 name = "qpeek-app"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "embed-resource",
  "gpui-kit",
  "qpeek-core",
  "qpeek-csv",
  "qpeek-dsb",
+ "qpeek-duckdb",
  "qpeek-hdf5",
  "qpeek-parquet",
  "qpeek-pickle",
@@ -5127,7 +5128,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-core"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "crossbeam-channel",
  "encoding_rs",
@@ -5138,7 +5139,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-csv"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -5151,7 +5152,17 @@ dependencies = [
 
 [[package]]
 name = "qpeek-dsb"
-version = "0.5.20261207"
+version = "0.6.20261208"
+dependencies = [
+ "flate2",
+ "qpeek-core",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
+name = "qpeek-duckdb"
+version = "0.6.20261208"
 dependencies = [
  "flate2",
  "qpeek-core",
@@ -5161,7 +5172,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-hdf5"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "cc",
  "encoding_rs",
@@ -5175,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-parquet"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -5191,7 +5202,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-pickle"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -5204,7 +5215,7 @@ dependencies = [
 
 [[package]]
 name = "qpeek-sqlite"
-version = "0.5.20261207"
+version = "0.6.20261208"
 dependencies = [
  "cc",
  "flate2",

@@ -18,6 +18,7 @@ pub enum FileFormat {
     Csv,
     Json,
     Sqlite,
+    DuckDb,
     Dsb,
 }
 
@@ -32,6 +33,7 @@ impl FileFormat {
             Self::Csv => "CSV/TXT",
             Self::Json => "JSON/JSONL",
             Self::Sqlite => "SQLite",
+            Self::DuckDb => "DuckDB",
             Self::Dsb => "DSB",
         }
     }
@@ -46,16 +48,17 @@ impl FileFormat {
             Self::Csv => "CSV",
             Self::Json => "JSON",
             Self::Sqlite => "SQL",
+            Self::DuckDb => "DDB",
             Self::Dsb => "DSB",
         }
     }
 
     /// Context-aware short badge distinguishing `.csv`/`.tsv`/`.txt`, `.arrow`/`.feather`/`.ipc`,
-    /// `.json`/`.jsonl`/`.ndjson`, `.sqlite`/`.db`, and `.npy`/`.npz` files.
+    /// `.json`/`.jsonl`/`.ndjson`, `.sqlite`/`.duckdb`/`.db`, and `.npy`/`.npz` files.
     pub fn badge_for_path(self, path: &Path) -> &'static str {
         if !matches!(
             self,
-            Self::Csv | Self::Numpy | Self::Arrow | Self::Json | Self::Sqlite
+            Self::Csv | Self::Numpy | Self::Arrow | Self::Json | Self::Sqlite | Self::DuckDb
         ) {
             return self.short_badge();
         }
@@ -79,6 +82,8 @@ impl FileFormat {
             (Self::Json, _) => "JSON",
             (Self::Sqlite, Some("db")) => "DB",
             (Self::Sqlite, _) => "SQL",
+            (Self::DuckDb, Some("db")) => "DB",
+            (Self::DuckDb, _) => "DDB",
             (Self::Numpy, Some("npz")) => "NPZ",
             (Self::Numpy, _) => "NPY",
             _ => self.short_badge(),
@@ -204,7 +209,17 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
         "arrow" | "arrows" | "feather" | "ipc" | "ftr" => FileFormat::Arrow,
         "pkl" | "pickle" | "pk" => FileFormat::Pickle,
         "npy" | "npz" => FileFormat::Numpy,
-        "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" | "db" => FileFormat::Sqlite,
+        "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" => FileFormat::Sqlite,
+        "duckdb" | "ddb" => FileFormat::DuckDb,
+        "db" => {
+            if compression == CompressionKind::None
+                && sniff_db_magic(path) == Some(DbMagicKind::DuckDb)
+            {
+                FileFormat::DuckDb
+            } else {
+                FileFormat::Sqlite
+            }
+        }
         "h5" | "hdf5" => FileFormat::Hdf5,
         "dsb" | "dmb" => FileFormat::Dsb,
         _ => return None,
@@ -571,6 +586,30 @@ mod tests {
             "SQL"
         );
         assert_eq!(
+            detect_supported_file(Path::new("analytics.duckdb")),
+            Some(DetectedFileKind {
+                format: FileFormat::DuckDb,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("bars.ddb")),
+            Some(DetectedFileKind {
+                format: FileFormat::DuckDb,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("analytics.duckdb"),
+                DetectedFileKind {
+                    format: FileFormat::DuckDb,
+                    compression: CompressionKind::None
+                }
+            ),
+            "DDB"
+        );
+        assert_eq!(
             detect_supported_file(Path::new("IM2612.dsb")),
             Some(DetectedFileKind {
                 format: FileFormat::Dsb,
@@ -618,6 +657,20 @@ mod tests {
         duck_hdr[8..12].copy_from_slice(b"DUCK");
         fs::write(&duck_p, duck_hdr).unwrap();
         assert_eq!(sniff_db_magic(&duck_p), Some(DbMagicKind::DuckDb));
+        assert_eq!(
+            detect_supported_file(&duck_p),
+            Some(DetectedFileKind {
+                format: FileFormat::DuckDb,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(&sqlite_p),
+            Some(DetectedFileKind {
+                format: FileFormat::Sqlite,
+                compression: CompressionKind::None
+            })
+        );
 
         let enc_p = dir.path().join("encrypted.db");
         fs::write(&enc_p, [0xA7u8; 64]).unwrap();

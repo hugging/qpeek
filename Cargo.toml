@@ -7,12 +7,13 @@ members = [
     "crates/qpeek-pickle",
     "crates/qpeek-csv",
     "crates/qpeek-sqlite",
+    "crates/qpeek-duckdb",
     "crates/qpeek-dsb",
     "crates/qpeek-app",
 ]
 
 [workspace.package]
-version = "0.5.20261207"
+version = "0.6.20261208"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["bwq"]
@@ -24,6 +25,7 @@ qpeek-parquet = { path = "crates/qpeek-parquet" }
 qpeek-pickle = { path = "crates/qpeek-pickle" }
 qpeek-csv = { path = "crates/qpeek-csv" }
 qpeek-sqlite = { path = "crates/qpeek-sqlite" }
+qpeek-duckdb = { path = "crates/qpeek-duckdb" }
 qpeek-dsb = { path = "crates/qpeek-dsb" }
 
 # GUI stack (zero WebView2 / wry runtime dependency)
@@ -94,6 +96,8 @@ opt-level = 3
 [profile.release.package.qpeek-dsb]
 opt-level = 3
 [profile.release.package.qpeek-sqlite]
+opt-level = 3
+[profile.release.package.qpeek-duckdb]
 opt-level = 3
 [profile.release.package.arrow-array]
 opt-level = 3

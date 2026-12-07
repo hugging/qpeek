@@ -14,6 +14,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_GENERATOR: Ninja
+  DUCKDB_VERSION: v2.0.1
+  DUCKDB_ARCHIVE_SHA256: d51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce
 
 jobs:
   build-windows:
@@ -35,35 +37,79 @@ jobs:
       - name: Cache Cargo & build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Download & verify official DuckDB plugin DLL
+        shell: pwsh
+        run: |
+          $url = "https://github.com/duckdb/duckdb/releases/download/$env:DUCKDB_VERSION/duckdb-shared-libs-windows-amd64.tar.gz"
+          $archive = Join-Path $env:RUNNER_TEMP "duckdb-shared-libs-windows-amd64.tar.gz"
+          $extractDir = Join-Path $env:RUNNER_TEMP "duckdb-extract"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:DUCKDB_ARCHIVE_SHA256) {
+            throw "DuckDB archive SHA-256 mismatch! Expected $env:DUCKDB_ARCHIVE_SHA256, got $actual"
+          }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          tar -xzf $archive -C $extractDir
+          $dll = (Get-ChildItem -Recurse $extractDir -Filter "duckdb.dll" | Select-Object -First 1).FullName
+          if (-not $dll) {
+            throw "duckdb.dll not found inside archive"
+          }
+          New-Item -ItemType Directory -Force -Path target\release\plugins | Out-Null
+          Copy-Item -Force $dll target\release\plugins\duckdb.dll
+          Write-Host ("Prepared target\release\plugins\duckdb.dll ({0:N2} MiB)" -f ((Get-Item target\release\plugins\duckdb.dll).Length / 1MB))
+
       - name: Run workspace unit tests
+        env:
+          QPEEK_REQUIRE_DUCKDB_TESTS: "1"
+          QPEEK_DUCKDB_DLL: "${{ github.workspace }}\\target\\release\\plugins\\duckdb.dll"
         run: cargo test --workspace --locked
 
       - name: Build standalone Release binary
         run: cargo build --release -p qpeek-app --locked
 
-      - name: Verify runtime & embedded static HDF5 filters
+      - name: Verify runtime, static HDF5 filters & dynamic DuckDB plugin
         shell: pwsh
         run: |
           .\target\release\qpeek.exe --version
-          .\target\release\qpeek.exe --check-runtime
+          $banner = .\target\release\qpeek.exe --check-runtime
+          Write-Host $banner
+          if ($banner -notmatch "DuckDB v") {
+            throw "Expected --check-runtime to detect plugins\duckdb.dll"
+          }
 
-      - name: Package executable & SHA-256 checksum
+      - name: Package Lite and Full ZIP archives
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item .\target\release\qpeek.exe dist\qpeek-windows-x64.exe
-          $hash = (Get-FileHash -Algorithm SHA256 dist\qpeek-windows-x64.exe).Hash.ToLowerInvariant()
-          "$hash  qpeek-windows-x64.exe" | Out-File -Encoding ascii -NoNewline dist\qpeek-windows-x64.exe.sha256
-          Write-Host "SHA-256: $hash"
-          Write-Host ("Size: {0:N2} MiB" -f ((Get-Item dist\qpeek-windows-x64.exe).Length / 1MB))
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
+          New-Item -ItemType Directory -Force -Path dist\stage-lite | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\stage-full\plugins | Out-Null
 
-      - name: Upload build artifact
+          Copy-Item -Force .\target\release\qpeek.exe dist\stage-lite\qpeek-windows-x64.exe
+          Copy-Item -Force .\target\release\qpeek.exe dist\stage-full\qpeek-windows-x64.exe
+          Copy-Item -Force .\target\release\plugins\duckdb.dll dist\stage-full\plugins\duckdb.dll
+
+          $liteZip = Join-Path (Resolve-Path dist).Path "qpeek-windows-x64-lite.zip"
+          $fullZip = Join-Path (Resolve-Path dist).Path "qpeek-windows-x64-full.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path dist\stage-lite).Path, $liteZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path dist\stage-full).Path, $fullZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          foreach ($zipPath in @($liteZip, $fullZip)) {
+            $z = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            $entries = ($z.Entries | ForEach-Object { $_.FullName }) -join ", "
+            $z.Dispose()
+            $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+            $sizeMb = (Get-Item $zipPath).Length / 1MB
+            Write-Host ("{0} ({1:N2} MiB) | SHA-256: {2} | Entries: [{3}]" -f (Split-Path -Leaf $zipPath), $sizeMb, $hash, $entries)
+          }
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: qpeek-windows-x64
+          name: qpeek-windows-x64-releases
           path: |
-            dist/qpeek-windows-x64.exe
-            dist/qpeek-windows-x64.exe.sha256
+            dist/qpeek-windows-x64-lite.zip
+            dist/qpeek-windows-x64-full.zip
           retention-days: 30
 
       - name: Publish GitHub Release on tag push
@@ -72,5 +118,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/qpeek-windows-x64.exe
-            dist/qpeek-windows-x64.exe.sha256
+            dist/qpeek-windows-x64-lite.zip
+            dist/qpeek-windows-x64-full.zip

@@ -32,6 +32,7 @@ It compiles into a **single standalone executable** with **zero external runtime
 | **Pickle** | `.pkl`, `.pickle`, `.pk`, `.gz`, `.zst` | Pure-Rust Pickle Protocol `0–5` VM + NumPy `1.x/2.x` + Pandas `1.x–3.0` (`DataFrame`, `Series`, `BlockManager`, `MultiIndex`, `Categorical`, `ArrowExtensionArray`, nullable masks), lazy disk-backed NumPy blocks, safe read-only fallback for unknown Python classes |
 | **NumPy** | `.npy`, `.npz`, `.gz`, `.zst` | Native `.npy` (v1/v2/v3, C/Fortran order, 1D/2D/3D tensor slicing, structured compound dtypes, pickled `\|O` arrays) and `.npz` (ZIP/ZIP64 central directory, Zero-RAM uncompressed seek & lazy per-array DEFLATE decompression) |
 | **SQLite** | `.sqlite`, `.sqlite3`, `.db3`, `.s3db`, `.sl3`, `.sqlitedb`, `.db` (+ `.gz`/`.zst`) | Pure-C statically compiled `SQLite3MultipleCiphers` (`SQLite 3.54.1`, zero OpenSSL) with automatic `.db` magic routing, Zero-Hold read-only WAL/immutable access, `O(log N)` `rowid` pagination, streaming charts, and in-memory multi-cipher unlock (`SQLCipher 1–4`, `ChaCha20/sqleet`, `wxSQLite3 AES-256/128`, `RC4`, `Ascon-128`) |
+| **DuckDB** | `.duckdb`, `.ddb`, `.db` (+ `.gz`/`.zst`) | Dynamic plugin loader (`plugins\duckdb.dll`, DuckDB `v2.0.1` C API, zero main-binary bloat) with automatic `.db` `"DUCK"` magic routing, full multi-schema Tables & Views, native `DECIMAL`/`DATE`/`TIMESTAMP`/`UUID` + formatted `STRUCT`/`LIST`/`MAP`, Zero-Hold `READ_ONLY` access, and streaming charts |
 | **HDF5** | `.h5`, `.hdf5` | Statically linked `libhdf5 2.2.0` with built-in `zlib`, `blosc`, `lzf`, and `zstd` filters; supports 1D/2D matrices, 1D `Compound` Tick structs, and interactive 3D tensor axis slicing |
 | **WonderTrader DSB** | `.dsb`, `.dmb` (+ `.gz`/`.zst`) | Native binary decoder for WonderTrader K-Line (`WTSBarStruct`), 10-level Tick (`WTSTickStruct` with `DBL_MAX` cleaning), and L2 Order Queue / Order Detail / Transaction structs, streaming Zstd decompression + zero-RAM uncompressed seek |
 
@@ -49,7 +50,9 @@ It compiles into a **single standalone executable** with **zero external runtime
   - **Candlestick (K-Line) Chart**: Auto-detects `open / high / low / close / volume` columns with configurable `Red-Up / Green-Down` vs. `Green-Up / Red-Down` palettes.
   - **Streaming MinMax Downsampling**: Automatically engages peak/valley-preserving downsampling above `5,000` rows in constant memory, plus custom `[Start .. End]` row slicing and live crosshair HUD.
 - **Schema & Meta View (`Ctrl+3`)**
-  - Displays dataset shape, storage/codec summary, file modification timestamp, column logical/raw types, inferred timestamp encodings, Parquet footer statistics, and HDF5/Pickle/DSB attributes.
+  - Displays dataset shape, storage/codec summary, file modification timestamp, column logical/raw types, inferred timestamp encodings, Parquet footer statistics, and HDF5/Pickle/SQLite/DuckDB/DSB attributes.
+- **Windows File Associations (`Options → File Associations...`)**
+  - Zero-UAC, current-user (`HKCU\Software\Classes`) file association manager with grouped checkboxes (specialized quant/binary/DB formats pre-selected; `.csv`/`.json`/`.db` opt-in), portable exe path repair, instant Explorer icon refresh (`SHChangeNotify`), one-click Windows Default Apps launcher, and clean `Unregister All` (also via `--register-assoc` / `--unregister-assoc` CLI flags).
 
 ---
 
@@ -84,12 +87,16 @@ It compiles into a **single standalone executable** with **zero external runtime
 # Run all workspace unit tests
 cargo test --workspace
 
-# Build optimized standalone Release executable (~18.6 MiB)
+# Build optimized standalone Release executable (~21 MiB Lite; place optional duckdb.dll under target\release\plugins\duckdb.dll)
 cargo build --release -p qpeek-app
 
-# Verify version and static HDF5 compression filters
+# Verify version, embedded engines, and optional DuckDB plugin
 .\target\release\qpeek.exe --version
 .\target\release\qpeek.exe --check-runtime
+
+# Optional: register / unregister current-user Windows file associations (no Admin / UAC)
+.\target\release\qpeek.exe --register-assoc
+.\target\release\qpeek.exe --unregister-assoc
 ```
 
 ### Command-Line Usage
@@ -120,6 +127,7 @@ qpeek/
     ├── qpeek-parquet/        # Pure-Rust Parquet & Arrow IPC / Feather v2 engine
     ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy (.npy/.npz) & Pandas reconstructor
     ├── qpeek-sqlite/         # Pure-C SQLite3MultipleCiphers engine (Zero-Hold read-only + multi-cipher unlock)
+    ├── qpeek-duckdb/         # Dynamic plugins\duckdb.dll C API engine (multi-schema Tables & Views)
     ├── qpeek-hdf5/           # Static libhdf5 engine (zlib + blosc + lzf + zstd)
     ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
     └── qpeek-app/            # GPUI native desktop UI (Explorer, Tabs, Table, Chart, Schema)
@@ -133,6 +141,7 @@ qpeek/
 - [gpui-kit](https://github.com/longbridge/gpui-kit) / [GPUI](https://www.gpui.rs/) — GPU-accelerated native desktop UI framework.
 - [Apache Arrow / Parquet (`arrow-rs`)](https://github.com/apache/arrow-rs) & [hdf5-metno](https://github.com/metno/hdf5-rust) — Rust columnar and HDF5 ecosystem foundations.
 - [SQLite3MultipleCiphers](https://github.com/utelle/SQLite3MultipleCiphers) — pure-C SQLite encryption extension supporting SQLCipher, ChaCha20, wxSQLite3 AES, RC4, and Ascon-128.
+- [DuckDB](https://duckdb.org/) — official C API shared library dynamically loaded from `plugins\duckdb.dll`.
 - [WonderTrader](https://github.com/wondertrader/wondertrader) — `.dsb` / `.dmb` binary market data format specification.
 
 ---
