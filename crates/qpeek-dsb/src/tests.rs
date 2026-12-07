@@ -170,7 +170,8 @@ fn decodes_10_level_wtstickstruct_zstd_and_cleans_dbl_max_sentinel() {
     }
 
     let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
-    let hdr = make_v2_header(20, 4, compressed.len() as u64);
+    // Canonical BT_HIS_Ticks = 24, BLOCK_VERSION_CMP_V2 = 4
+    let hdr = make_v2_header(24, 4, compressed.len() as u64);
     let mut file_bytes = Vec::with_capacity(20 + compressed.len());
     file_bytes.extend_from_slice(&hdr);
     file_bytes.extend_from_slice(&compressed);
@@ -249,7 +250,7 @@ fn decodes_l2_order_detail_transaction_and_order_queue() {
         CellRef::Str("[100, 200, 50]")
     );
 
-    // 2. Transaction (type = 26, 112B)
+    // 2. Transaction (canonical BT_HIS_Trnsctn = 25, 112B)
     let mut tr_rec = vec![0u8; 112];
     tr_rec[0..4].copy_from_slice(b"SZSE");
     tr_rec[16..22].copy_from_slice(b"000001");
@@ -262,7 +263,7 @@ fn decodes_l2_order_detail_transaction_and_order_queue() {
     tr_rec[80..88].copy_from_slice(&12.34_f64.to_le_bytes());
     tr_rec[88..96].copy_from_slice(&500.0_f64.to_le_bytes());
     let tr_path = dir.path().join("trans.dsb");
-    let mut tr_file = make_v2_header(26, 3, tr_rec.len() as u64).to_vec();
+    let mut tr_file = make_v2_header(25, 3, tr_rec.len() as u64).to_vec();
     tr_file.extend_from_slice(&tr_rec);
     fs::write(&tr_path, tr_file).unwrap();
 
@@ -276,6 +277,273 @@ fn decodes_l2_order_detail_transaction_and_order_queue() {
         .unwrap();
     assert_eq!(tr_slice.columns[4].cell_at(0), CellRef::Str("000001"));
     assert_eq!(tr_slice.columns[8].cell_at(0), CellRef::Float64(12.34));
+}
+
+#[test]
+fn decodes_tick_old_402b_packed_and_rt_dmb_and_cache_dmb_and_lcm_disambiguation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = DsbEngine::new();
+
+    // 1. Canonical 402-byte packed `WTSTickStructOld` (type=24, version=2 Zstd)
+    let mut old_raw = vec![0u8; 402 * 10];
+    for i in 0..10usize {
+        let rec = &mut old_raw[i * 402..(i + 1) * 402];
+        rec[0..5].copy_from_slice(b"CFFEX");
+        rec[10..16].copy_from_slice(b"IF2101");
+        rec[42..50].copy_from_slice(&(5230.0 + i as f64 * 0.2).to_le_bytes()); // price @ 42
+        rec[50..58].copy_from_slice(&5230.0_f64.to_le_bytes()); // open @ 50
+        rec[58..66].copy_from_slice(&5240.0_f64.to_le_bytes()); // high @ 58
+        rec[66..74].copy_from_slice(&5220.0_f64.to_le_bytes()); // low @ 66
+        rec[98..102].copy_from_slice(&(240_u32 + i as u32 * 5).to_le_bytes()); // total_volume @ 98
+        rec[102..106].copy_from_slice(&5_u32.to_le_bytes()); // volume @ 102
+        rec[122..126].copy_from_slice(&90767_u32.to_le_bytes()); // open_interest @ 122
+        rec[126..130].copy_from_slice(&(-59_i32).to_le_bytes()); // diff_interest @ 126
+        rec[130..134].copy_from_slice(&20210104_u32.to_le_bytes()); // trading_date @ 130
+        rec[134..138].copy_from_slice(&20210104_u32.to_le_bytes()); // action_date @ 134
+        rec[138..142].copy_from_slice(&(92_900_400_u32 + i as u32 * 500).to_le_bytes()); // action_time @ 138
+        rec[162..170].copy_from_slice(&5229.8_f64.to_le_bytes()); // bid_price_1 @ 162
+        rec[242..250].copy_from_slice(&5230.2_f64.to_le_bytes()); // ask_price_1 @ 242
+        rec[322..326].copy_from_slice(&12_u32.to_le_bytes()); // bid_qty_1 @ 322
+        rec[362..366].copy_from_slice(&8_u32.to_le_bytes()); // ask_qty_1 @ 362
+    }
+    let old_comp = zstd::stream::encode_all(old_raw.as_slice(), 3).unwrap();
+    let old_path = dir.path().join("IF_old_tick.dsb");
+    let mut old_file = make_v2_header(24, 2, old_comp.len() as u64).to_vec();
+    old_file.extend_from_slice(&old_comp);
+    fs::write(&old_path, old_file).unwrap();
+
+    let old_addr = DatasetAddress::new(&old_path, FileFormat::Dsb, "/");
+    let old_meta = engine.inspect_dataset_meta(&old_addr).unwrap();
+    assert_eq!(old_meta.row_count, 10);
+    assert!(old_meta
+        .storage_summary
+        .as_deref()
+        .unwrap()
+        .contains("WTSTickStructOld (402B)"));
+    let old_slice = engine
+        .read_table_slice(&SliceRequest {
+            address: old_addr,
+            row_offset: 0,
+            row_limit: 3,
+            col_indices: None,
+        })
+        .unwrap();
+    assert_eq!(old_slice.columns[0].cell_at(0), CellRef::Int64(20210104));
+    assert_eq!(old_slice.columns[2].cell_at(0), CellRef::Int64(92_900_400));
+    assert_eq!(old_slice.columns[4].cell_at(0), CellRef::Str("IF2101"));
+    assert_eq!(old_slice.columns[5].cell_at(0), CellRef::Float64(5230.0));
+    assert_eq!(old_slice.columns[19].cell_at(0), CellRef::Int64(-59));
+    assert_eq!(old_slice.columns[22].cell_at(0), CellRef::Int64(12)); // bid_qty_1
+
+    // 2. LCM byte-length disambiguation (15 * 512 == 7680 == 16 * 480):
+    //    Multi-row date/time validation must pick 512B WTSTickStruct without false-matching 480B OrdQue!
+    let mut lcm_ticks = vec![0u8; 512 * 15];
+    for i in 0..15usize {
+        let rec = &mut lcm_ticks[i * 512..(i + 1) * 512];
+        rec[0..5].copy_from_slice(b"CFFEX");
+        rec[16..22].copy_from_slice(b"IC2612");
+        rec[48..56].copy_from_slice(&(5800.0 + i as f64).to_le_bytes());
+        rec[152..156].copy_from_slice(&20261207_u32.to_le_bytes());
+        rec[156..160].copy_from_slice(&20261207_u32.to_le_bytes());
+        rec[160..164].copy_from_slice(&(93_000_000_u32 + i as u32 * 500).to_le_bytes());
+    }
+    let lcm_path = dir.path().join("lcm_tick.dsb");
+    let mut lcm_file = make_v2_header(24, 3, lcm_ticks.len() as u64).to_vec();
+    lcm_file.extend_from_slice(&lcm_ticks);
+    fs::write(&lcm_path, lcm_file).unwrap();
+    let lcm_meta = engine
+        .inspect_dataset_meta(&DatasetAddress::new(&lcm_path, FileFormat::Dsb, "/"))
+        .unwrap();
+    assert_eq!(lcm_meta.row_count, 15);
+    assert!(lcm_meta
+        .storage_summary
+        .as_deref()
+        .unwrap()
+        .contains("WTSTickStruct (512B)"));
+
+    // 3. `cache.dmb` (`type=4`, `version=1` header, 20B RTBlockHeader + 516B TickCacheItem, active=2, capacity=4)
+    let cache_path = dir.path().join("cache.dmb");
+    let mut cache_bytes = vec![0u8; 20 + 516 * 4];
+    cache_bytes[0..8].copy_from_slice(b"&^%$#@!\0");
+    cache_bytes[8..10].copy_from_slice(&4_u16.to_le_bytes()); // BT_RT_Cache
+    cache_bytes[10..12].copy_from_slice(&1_u16.to_le_bytes()); // ver=1 (untrustworthy in cache.dmb!)
+    cache_bytes[12..16].copy_from_slice(&2_u32.to_le_bytes()); // size = 2
+    cache_bytes[16..20].copy_from_slice(&4_u32.to_le_bytes()); // capacity = 4
+    for i in 0..2usize {
+        let item = &mut cache_bytes[20 + i * 516..20 + (i + 1) * 516];
+        item[0..4].copy_from_slice(&20261207_u32.to_le_bytes()); // cache_date
+        let tick = &mut item[4..516];
+        tick[0..5].copy_from_slice(b"CFFEX");
+        tick[16..22].copy_from_slice(if i == 0 { b"IF2612" } else { b"IC2612" });
+        tick[48..56].copy_from_slice(&(3980.2 + i as f64 * 2500.0).to_le_bytes());
+        tick[152..156].copy_from_slice(&20261207_u32.to_le_bytes());
+        tick[156..160].copy_from_slice(&20261207_u32.to_le_bytes());
+        tick[160..164].copy_from_slice(&93_650_500_u32.to_le_bytes());
+    }
+    fs::write(&cache_path, cache_bytes).unwrap();
+
+    let cache_addr = DatasetAddress::new(&cache_path, FileFormat::Dsb, "/");
+    let cache_meta = engine.inspect_dataset_meta(&cache_addr).unwrap();
+    assert_eq!(cache_meta.row_count, 2);
+    assert!(cache_meta
+        .storage_summary
+        .as_deref()
+        .unwrap()
+        .contains("TickCacheItem (516B)"));
+    let cache_slice = engine
+        .read_table_slice(&SliceRequest {
+            address: cache_addr,
+            row_offset: 0,
+            row_limit: 5,
+            col_indices: None,
+        })
+        .unwrap();
+    assert_eq!(cache_slice.row_count, 2);
+    assert_eq!(cache_slice.columns[0].cell_at(0), CellRef::Int64(20261207));
+    assert_eq!(cache_slice.columns[5].cell_at(0), CellRef::Str("IF2612"));
+    assert_eq!(cache_slice.columns[5].cell_at(1), CellRef::Str("IC2612"));
+
+    // 4. `rt/ticks/*.dmb` (`RTDayBlockHeader` 24B: `[12..16]=size, [16..20]=cap, [20..24]=date`)
+    let rt_path = dir.path().join("IC2612.dmb");
+    let mut rt_bytes = vec![0u8; 24 + 512 * 5];
+    rt_bytes[0..8].copy_from_slice(b"&^%$#@!\0");
+    rt_bytes[8..10].copy_from_slice(&3_u16.to_le_bytes()); // BT_RT_Ticks
+    rt_bytes[10..12].copy_from_slice(&3_u16.to_le_bytes()); // RAW_V2
+    rt_bytes[12..16].copy_from_slice(&3_u32.to_le_bytes()); // size = 3
+    rt_bytes[16..20].copy_from_slice(&5_u32.to_le_bytes()); // capacity = 5
+    rt_bytes[20..24].copy_from_slice(&20261207_u32.to_le_bytes()); // date = 20261207
+    for i in 0..3usize {
+        let rec = &mut rt_bytes[24 + i * 512..24 + (i + 1) * 512];
+        rec[0..5].copy_from_slice(b"CFFEX");
+        rec[16..22].copy_from_slice(b"IC2612");
+        rec[48..56].copy_from_slice(&(6510.0 + i as f64).to_le_bytes());
+        rec[152..156].copy_from_slice(&20261207_u32.to_le_bytes());
+        rec[156..160].copy_from_slice(&20261207_u32.to_le_bytes());
+        rec[160..164].copy_from_slice(&(93_100_000_u32 + i as u32 * 500).to_le_bytes());
+    }
+    fs::write(&rt_path, rt_bytes).unwrap();
+
+    let rt_addr = DatasetAddress::new(&rt_path, FileFormat::Dsb, "/");
+    let rt_meta = engine.inspect_dataset_meta(&rt_addr).unwrap();
+    assert_eq!(rt_meta.row_count, 3);
+    assert_eq!(
+        rt_meta
+            .attributes
+            .iter()
+            .find(|a| a.key == "rt_trading_date")
+            .map(|a| a.value.as_str()),
+        Some("20261207")
+    );
+}
+
+#[test]
+fn reads_optional_local_tick_dsb_end_to_end() {
+    let Some(env_path) = std::env::var_os("QPEEK_TEST_TICK_DSB_PATH") else {
+        return;
+    };
+    let real_path = Path::new(&env_path);
+    if !real_path.exists() {
+        return;
+    }
+
+    let engine = DsbEngine::new();
+    let (_stamp, tree) = engine.inspect_file_tree(real_path).expect("inspect tick tree");
+    assert_eq!(tree.len(), 1);
+    assert!(
+        tree[0].name.starts_with("tick"),
+        "expected tick node, got {}",
+        tree[0].name
+    );
+
+    let addr = DatasetAddress::new(real_path, FileFormat::Dsb, "/");
+    let meta = engine.inspect_dataset_meta(&addr).expect("inspect tick meta");
+    assert!(meta.row_count > 0);
+    assert_eq!(meta.col_count, 61);
+
+    let slice = engine
+        .read_table_slice(&SliceRequest {
+            address: addr.clone(),
+            row_offset: 0,
+            row_limit: 20,
+            col_indices: None,
+        })
+        .expect("read tick head slice");
+    assert!(slice.row_count > 0);
+
+    // Check multiple rows for valid formatted YYYY-MM-DD dates & HH:MM:SS:mmm times
+    for r in 0..slice.row_count {
+        let d_fmt = format_cell(
+            slice.columns[0].cell_at(r),
+            &meta.columns[0],
+            FormatOptions::default(),
+        );
+        let t_fmt = format_cell(
+            slice.columns[2].cell_at(r),
+            &meta.columns[2],
+            FormatOptions::default(),
+        );
+        assert_eq!(
+            d_fmt.text.len(),
+            10,
+            "row {r} trading_date should format as YYYY-MM-DD, got {}",
+            d_fmt.text
+        );
+        assert_eq!(&d_fmt.text[4..5], "-");
+        assert!(
+            t_fmt.text.contains(':'),
+            "row {r} action_time should format as HH:MM:SS:mmm, got {}",
+            t_fmt.text
+        );
+    }
+
+    let first_attr = meta
+        .attributes
+        .iter()
+        .find(|a| a.key == "first_record")
+        .map(|a| a.value.as_str())
+        .unwrap_or("");
+    let last_attr = meta
+        .attributes
+        .iter()
+        .find(|a| a.key == "last_record")
+        .map(|a| a.value.as_str())
+        .unwrap_or("");
+    println!(
+        "Verified tick DSB: rows={}, summary={:?}, exchg={:?}, code={:?}, price0={:?}, first={}, last={}",
+        meta.row_count,
+        meta.storage_summary,
+        slice.columns[3].cell_at(0),
+        slice.columns[4].cell_at(0),
+        slice.columns[5].cell_at(0),
+        first_attr,
+        last_attr
+    );
+
+    // Verify Line chart series over `price` column (index 5)
+    let line = engine
+        .read_chart_series(&ChartSeriesRequest {
+            address: addr,
+            row_start: 0,
+            row_end: None,
+            target_buckets: 600,
+            kind: ChartSeriesKind::Line {
+                x_col: None,
+                y_cols: vec![5],
+            },
+        })
+        .expect("tick price line chart");
+    match line {
+        ChartDataResult::Lines {
+            total_rows_scanned,
+            series,
+            ..
+        } => {
+            assert_eq!(total_rows_scanned, meta.row_count);
+            assert_eq!(series.len(), 1);
+            assert!(!series[0].1.is_empty());
+        }
+        _ => panic!("expected line chart"),
+    }
 }
 
 #[test]

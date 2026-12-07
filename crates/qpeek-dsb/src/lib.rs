@@ -66,14 +66,14 @@ impl CachedDsb {
         if outer.is_empty() {
             format!(
                 "{} · {} ({}B) · {comp}",
-                self.header.kind.short_code(),
+                self.layout.resolved_kind.short_code(),
                 self.layout.struct_name,
                 self.layout.stride
             )
         } else {
             format!(
                 "{} · {} ({}B) · {comp} · {outer}",
-                self.header.kind.short_code(),
+                self.layout.resolved_kind.short_code(),
                 self.layout.struct_name,
                 self.layout.stride
             )
@@ -218,8 +218,11 @@ fn open_dsb_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<CachedDsb> {
         drop(file);
 
         let raw = decompress_zstd_stream(&packed)?;
-        let layout = resolve_record_layout(header.kind, &raw, raw.len())?;
-        let row_count = raw.len() / layout.stride;
+        let layout = resolve_record_layout(&header, &raw, raw.len())?;
+        let capacity_rows = raw.len() / layout.stride;
+        let row_count = header
+            .rt_record_count
+            .map_or(capacity_rows, |n| n.min(capacity_rows));
         let (first_summary, last_summary) = compute_edge_summaries(&raw, &layout, row_count);
 
         Ok(CachedDsb {
@@ -234,17 +237,18 @@ fn open_dsb_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<CachedDsb> {
             backing: DsbBacking::Memory(Arc::new(raw)),
         })
     } else {
-        // Uncompressed `.dsb` / `.dmb`: sample first record + last record, then drop OS handle (`0 B` RAM)!
+        // Uncompressed `.dsb` / `.dmb`: sample up to 32 records (~16.5 KiB) for multi-row date/time validation,
+        // read last active record summary, and immediately drop the OS handle (`0 B` cached payload RAM)!
         let data_offset = header.header_len as u64;
         let avail_bytes = header.payload_size as usize;
-        let sample_len = avail_bytes.min(4096);
+        let sample_len = avail_bytes.min(32 * 516);
         file.seek(SeekFrom::Start(data_offset))
             .map_err(|e| QpeekError::io(path, e))?;
         let mut sample = vec![0u8; sample_len];
         file.read_exact(&mut sample)
             .map_err(|e| QpeekError::io(path, e))?;
 
-        let layout = resolve_record_layout(header.kind, &sample, avail_bytes)?;
+        let layout = resolve_record_layout(&header, &sample, avail_bytes)?;
         let capacity_rows = avail_bytes / layout.stride;
         let row_count = match header.rt_record_count {
             Some(rt_n) => rt_n.min(capacity_rows),
@@ -306,7 +310,7 @@ fn parse_dsb_from_memory_file(
         payload.to_vec()
     };
 
-    let layout = resolve_record_layout(header.kind, &raw, raw.len())?;
+    let layout = resolve_record_layout(&header, &raw, raw.len())?;
     let capacity_rows = raw.len() / layout.stride;
     let row_count = header
         .rt_record_count
@@ -380,7 +384,7 @@ impl DataSource for DsbEngine {
             id: format!("dsb:{}", path.display()),
             name: format!(
                 "{} ({})",
-                cached.header.kind.short_code(),
+                cached.layout.resolved_kind.short_code(),
                 cached.layout.struct_name
             ),
             kind: TreeNodeKind::Dataset {
@@ -411,7 +415,10 @@ impl DataSource for DsbEngine {
             KeyValueAttr {
                 key: "block_type".to_string(),
                 dtype: "uint16".to_string(),
-                value: cached.header.kind.description(),
+                value: cached
+                    .layout
+                    .resolved_kind
+                    .description_with_raw(cached.header.raw_type),
             },
             KeyValueAttr {
                 key: "block_version".to_string(),
@@ -442,6 +449,13 @@ impl DataSource for DsbEngine {
             },
         ];
 
+        if let Some(cap) = cached.header.rt_capacity {
+            attributes.push(KeyValueAttr {
+                key: "rt_capacity".to_string(),
+                dtype: "usize".to_string(),
+                value: cap.to_string(),
+            });
+        }
         if let Some(rt_date) = cached.header.rt_date {
             attributes.push(KeyValueAttr {
                 key: "rt_trading_date".to_string(),

@@ -138,13 +138,37 @@ pub fn auto_detect_ohlcv(columns: &[ColumnSchema]) -> OhlcvMapping {
     mapping
 }
 
-/// Picks default `(x_col, y_cols)` for Line mode: time column as X, `close` or first 1~2 numeric columns as Y.
+/// Picks default `(x_col, y_cols)` for Line mode: full timestamp column as X (or Row Index when
+/// date and intraday tick time are split across separate columns), and `close`/`price` as Y.
 pub fn default_line_selection(columns: &[ColumnSchema]) -> (Option<usize>, Vec<usize>) {
+    let has_split_tick_time = columns
+        .iter()
+        .any(|c| c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::TimeOfDayMillis9));
+
     let x_col = columns
         .iter()
         .find(|c| {
-            c.inferred_timestamp.is_some()
-                || matches!(c.logical_type, LogicalType::TimestampNs { .. } | LogicalType::Date32)
+            matches!(
+                c.logical_type,
+                LogicalType::TimestampNs { .. } | LogicalType::Date32
+            ) || matches!(
+                c.inferred_timestamp,
+                Some(ts)
+                    if !matches!(
+                        ts,
+                        qpeek_core::TimestampEncoding::CalendarDate8
+                            | qpeek_core::TimestampEncoding::TimeOfDayMillis9
+                    )
+            )
+        })
+        .or_else(|| {
+            // Only fall back to a date-only column (`YYYYMMDD`) when there is NO intraday tick time column
+            // (e.g. daily bars), avoiding collapsing 30,000 single-day ticks onto one constant date X value.
+            (!has_split_tick_time).then(|| {
+                columns.iter().find(|c| {
+                    c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::CalendarDate8)
+                })
+            })?
         })
         .map(|c| c.index);
 

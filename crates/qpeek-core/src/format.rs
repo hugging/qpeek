@@ -598,6 +598,10 @@ pub fn format_timestamp_i64(value: i64, encoding: TimestampEncoding, tz: Display
         TimestampEncoding::TimeOfDayMillis9 => {
             if let Some((hh, mm, ss, ms)) = validate_hms_ms(value) {
                 format!("{hh:02}:{mm:02}:{ss:02}:{ms:03}")
+            } else if value == 240_000_000 {
+                "24:00:00:000".to_string()
+            } else if (240_000..240_060).contains(&value) {
+                format!("24:00:{:02}:000", value % 100)
             } else {
                 value.to_string()
             }
@@ -605,6 +609,13 @@ pub fn format_timestamp_i64(value: i64, encoding: TimestampEncoding, tz: Display
         TimestampEncoding::WtBarMinute => {
             if value <= 0 {
                 return value.to_string();
+            }
+            if value <= 2400 {
+                let hh = (value / 100) as u32;
+                let mm = (value % 100) as u32;
+                if hh <= 24 && mm <= 59 && !(hh == 24 && mm > 0) {
+                    return format!("{hh:02}:{mm:02}");
+                }
             }
             let year_part = value / 100_000_000;
             let year = if year_part >= 1900 {
