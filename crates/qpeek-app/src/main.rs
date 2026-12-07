@@ -19,10 +19,10 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use qpeek_core::{EngineRegistry, IoWorkerHandle};
-use qpeek_csv::CsvEngine;
+use qpeek_csv::{CsvEngine, JsonEngine};
 use qpeek_dsb::DsbEngine;
 use qpeek_hdf5::{init_hdf5_runtime, Hdf5Engine};
-use qpeek_parquet::ParquetEngine;
+use qpeek_parquet::{ArrowEngine, ParquetEngine};
 use qpeek_pickle::{NumpyEngine, PickleEngine};
 
 // S2: Embed only the minimal Lucide/Window SVG icons actually referenced by gpui-component
@@ -55,7 +55,9 @@ gpui_kit::assets::icon_assets!(
 fn build_engine_registry() -> EngineRegistry {
     let mut registry = EngineRegistry::new();
     registry.register(Arc::new(CsvEngine::new()));
+    registry.register(Arc::new(JsonEngine::new()));
     registry.register(Arc::new(ParquetEngine::new()));
+    registry.register(Arc::new(ArrowEngine::new()));
     registry.register(Arc::new(PickleEngine::new()));
     registry.register(Arc::new(NumpyEngine::new()));
     registry.register(Arc::new(Hdf5Engine::new()));
@@ -77,7 +79,7 @@ fn main() {
         match hdf5_info {
             Ok(info) => {
                 println!(
-                    "qpeek {} | CSV / TXT + Parquet + Pickle + NumPy + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
+                    "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
                     env!("CARGO_PKG_VERSION"),
                     info.summary_badge()
                 );

@@ -1,8 +1,11 @@
 pub mod encoding;
 pub mod index;
+pub mod json;
 pub mod parser;
 #[cfg(test)]
 mod tests;
+
+pub use json::JsonEngine;
 
 use std::collections::HashMap;
 use std::io::Read;

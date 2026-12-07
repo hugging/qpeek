@@ -12,9 +12,11 @@ use crate::model::{TreeNode, TreeNodeKind};
 pub enum FileFormat {
     Hdf5,
     Parquet,
+    Arrow,
     Pickle,
     Numpy,
     Csv,
+    Json,
     Dsb,
 }
 
@@ -23,9 +25,11 @@ impl FileFormat {
         match self {
             Self::Hdf5 => "HDF5",
             Self::Parquet => "Parquet",
+            Self::Arrow => "Arrow/Feather",
             Self::Pickle => "Pickle",
             Self::Numpy => "NumPy",
             Self::Csv => "CSV/TXT",
+            Self::Json => "JSON/JSONL",
             Self::Dsb => "DSB",
         }
     }
@@ -34,16 +38,19 @@ impl FileFormat {
         match self {
             Self::Hdf5 => "H5",
             Self::Parquet => "PQ",
+            Self::Arrow => "ARW",
             Self::Pickle => "PKL",
             Self::Numpy => "NPY",
             Self::Csv => "CSV",
+            Self::Json => "JSON",
             Self::Dsb => "DSB",
         }
     }
 
-    /// Context-aware short badge distinguishing `.csv`/`.tsv`/`.txt` and `.npy`/`.npz` files.
+    /// Context-aware short badge distinguishing `.csv`/`.tsv`/`.txt`, `.arrow`/`.feather`/`.ipc`,
+    /// `.json`/`.jsonl`/`.ndjson`, and `.npy`/`.npz` files.
     pub fn badge_for_path(self, path: &Path) -> &'static str {
-        if !matches!(self, Self::Csv | Self::Numpy) {
+        if !matches!(self, Self::Csv | Self::Numpy | Self::Arrow | Self::Json) {
             return self.short_badge();
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -58,6 +65,12 @@ impl FileFormat {
             (Self::Csv, Some("txt")) => "TXT",
             (Self::Csv, Some("tsv")) => "TSV",
             (Self::Csv, _) => "CSV",
+            (Self::Arrow, Some("feather" | "ftr")) => "FTR",
+            (Self::Arrow, Some("ipc")) => "IPC",
+            (Self::Arrow, _) => "ARW",
+            (Self::Json, Some("jsonl")) => "JSONL",
+            (Self::Json, Some("ndjson")) => "NDJSON",
+            (Self::Json, _) => "JSON",
             (Self::Numpy, Some("npz")) => "NPZ",
             (Self::Numpy, _) => "NPY",
             _ => self.short_badge(),
@@ -117,7 +130,7 @@ impl FileStamp {
 }
 
 /// Inspects file name extensions to determine if `qpeek` supports the file.
-/// Supports `.csv / .tsv / .txt / .parquet / .parq / .pq / .pkl / .pickle / .pk / .npy / .npz / .h5 / .hdf5 / .dsb / .dmb`
+/// Supports `.csv / .tsv / .txt / .json / .jsonl / .ndjson / .parquet / .parq / .pq / .arrow / .arrows / .feather / .ipc / .ftr / .pkl / .pickle / .pk / .npy / .npz / .h5 / .hdf5 / .dsb / .dmb`
 /// and their `.gz / .zst` variants.
 pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
     let file_name = path.file_name()?.to_str()?;
@@ -134,7 +147,9 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
     let (_, ext) = stem_after_comp.rsplit_once('.')?;
     let format = match ext {
         "csv" | "tsv" | "txt" => FileFormat::Csv,
+        "json" | "jsonl" | "ndjson" => FileFormat::Json,
         "parquet" | "parq" | "pq" => FileFormat::Parquet,
+        "arrow" | "arrows" | "feather" | "ipc" | "ftr" => FileFormat::Arrow,
         "pkl" | "pickle" | "pk" => FileFormat::Pickle,
         "npy" | "npz" => FileFormat::Numpy,
         "h5" | "hdf5" => FileFormat::Hdf5,
@@ -395,6 +410,75 @@ mod tests {
                 }
             ),
             "NPZ"
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("factors.feather")),
+            Some(DetectedFileKind {
+                format: FileFormat::Arrow,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("stream.arrows")),
+            Some(DetectedFileKind {
+                format: FileFormat::Arrow,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("ticks.ipc.zst")),
+            Some(DetectedFileKind {
+                format: FileFormat::Arrow,
+                compression: CompressionKind::Zstd
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("bars.ftr")),
+            Some(DetectedFileKind {
+                format: FileFormat::Arrow,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("bars.feather"),
+                DetectedFileKind {
+                    format: FileFormat::Arrow,
+                    compression: CompressionKind::None
+                }
+            ),
+            "FTR"
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("config.json")),
+            Some(DetectedFileKind {
+                format: FileFormat::Json,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("events.jsonl.gz")),
+            Some(DetectedFileKind {
+                format: FileFormat::Json,
+                compression: CompressionKind::Gzip
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("ticks.ndjson")),
+            Some(DetectedFileKind {
+                format: FileFormat::Json,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("events.jsonl.gz"),
+                DetectedFileKind {
+                    format: FileFormat::Json,
+                    compression: CompressionKind::Gzip
+                }
+            ),
+            "JSONL.gz"
         );
         assert_eq!(
             detect_supported_file(Path::new("IM2612.dsb")),

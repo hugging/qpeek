@@ -1,6 +1,9 @@
 mod convert;
+pub mod ipc;
 mod pandas_meta;
 mod stats;
+
+pub use ipc::ArrowEngine;
 
 use std::collections::HashMap;
 use std::path::Path;

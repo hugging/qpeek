@@ -7,11 +7,14 @@ authors.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-ipc.workspace = true
 arrow-schema.workspace = true
+flate2.workspace = true
 parquet.workspace = true
 qpeek-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile = "3.20"

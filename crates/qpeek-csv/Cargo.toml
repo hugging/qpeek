@@ -10,6 +10,7 @@ encoding_rs.workspace = true
 flate2.workspace = true
 memchr.workspace = true
 qpeek-core.workspace = true
+serde_json.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

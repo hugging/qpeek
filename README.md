@@ -26,7 +26,9 @@ It compiles into a **single standalone executable** with **zero external runtime
 | Format | Extensions | Engine Highlights |
 | :--- | :--- | :--- |
 | **CSV / TXT** | `.csv`, `.tsv`, `.txt`, `.gz`, `.zst` | SIMD (`memchr`) sparse line index, auto-sniffed delimiters (`,`, `\t`, `\|`, `;`, whitespace, line), auto/manual encodings (`UTF-8`, `UTF-16 LE/BE`, `GB18030/GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `Win-1252`), incremental tail hot reload |
+| **JSON / JSONL** | `.json`, `.jsonl`, `.ndjson`, `.gz`, `.zst` | Auto-detects JSON Lines (Zero-RAM sparse line index + incremental tail hot reload) and tabular JSON (records, Pandas `split`, columnar dict, 1D/2D arrays) + interactive hierarchical tree for nested JSON documents |
 | **Parquet** | `.parquet`, `.parq`, `.pq` | Pure-Rust Apache Arrow/Parquet reader (`uncompressed`, `snappy`, `zstd`, `gzip`, `lz4`), projected column/RowGroup lazy slicing, Pandas `Index`/`MultiIndex` frozen columns, Footer min/max/null stats |
+| **Arrow / Feather** | `.arrow`, `.arrows`, `.feather`, `.ipc`, `.ftr`, `.gz`, `.zst` | Pure-Rust Arrow IPC File (Feather v2) & IPC Stream reader (`uncompressed`, `zstd`, `lz4`), metadata-only batch indexing, projected column lazy slicing, Pandas metadata & streaming charts |
 | **Pickle** | `.pkl`, `.pickle`, `.pk`, `.gz`, `.zst` | Pure-Rust Pickle Protocol `0–5` VM + NumPy `1.x/2.x` + Pandas `1.x–3.0` (`DataFrame`, `Series`, `BlockManager`, `MultiIndex`, `Categorical`, `ArrowExtensionArray`, nullable masks), lazy disk-backed NumPy blocks, safe read-only fallback for unknown Python classes |
 | **NumPy** | `.npy`, `.npz`, `.gz`, `.zst` | Native `.npy` (v1/v2/v3, C/Fortran order, 1D/2D/3D tensor slicing, structured compound dtypes, pickled `\|O` arrays) and `.npz` (ZIP/ZIP64 central directory, Zero-RAM uncompressed seek & lazy per-array DEFLATE decompression) |
 | **HDF5** | `.h5`, `.hdf5` | Statically linked `libhdf5 2.2.0` with built-in `zlib`, `blosc`, `lzf`, and `zstd` filters; supports 1D/2D matrices, 1D `Compound` Tick structs, and interactive 3D tensor axis slicing |
@@ -112,8 +114,8 @@ qpeek/
 ├── Cargo.lock                # Locked dependency snapshot for reproducible builds
 └── crates/
     ├── qpeek-core/           # DataSource trait, Zero-Hold I/O, formatters, streaming downsamplers, worker
-    ├── qpeek-csv/            # SIMD-indexed CSV / TSV / TXT engine (CJK / UTF-8 / UTF-16)
-    ├── qpeek-parquet/        # Pure-Rust Parquet / Arrow engine
+    ├── qpeek-csv/            # SIMD-indexed CSV / TSV / TXT & JSON / JSONL engine
+    ├── qpeek-parquet/        # Pure-Rust Parquet & Arrow IPC / Feather v2 engine
     ├── qpeek-pickle/         # Pure-Rust Pickle VM + NumPy (.npy/.npz) & Pandas reconstructor
     ├── qpeek-hdf5/           # Static libhdf5 engine (zlib + blosc + lzf + zstd)
     ├── qpeek-dsb/            # WonderTrader DSB / DMB binary market data engine
