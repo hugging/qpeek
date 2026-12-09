@@ -1,0 +1,64 @@
+name: Sync Historical Releases to Gitee
+
+on:
+  workflow_dispatch: # 仅支持手动点击运行
+
+jobs:
+  migrate-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror all branches and tags to Gitee
+        uses: wearerequired/git-mirror-action@master
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+        with:
+          source-repo: "git@github.com:hugging/qpeek.git"
+          destination-repo: "git@gitee.com:hugging/qpeek.git"
+
+      - name: Migrate all GitHub Releases to Gitee
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: hugging
+          GITEE_REPO: qpeek
+        run: |
+          # 按时间从旧到新获取最多 100 个历史 Release 的 Tag
+          TAGS=$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq 'reverse | .[].tagName')
+
+          for TAG in $TAGS; do
+            echo "========== 正在处理: $TAG =========="
+            NAME=$(gh release view "$TAG" --repo "${{ github.repository }}" --json name --jq '.name')
+            BODY=$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')
+            [ -z "$NAME" ] && NAME="Release $TAG"
+            [ -z "$BODY" ] && BODY="Synced from GitHub Release ($TAG)"
+
+            # 1. 在 Gitee 创建对应 Release
+            PAYLOAD=$(jq -n \
+              --arg token "$GITEE_TOKEN" \
+              --arg tag "$TAG" \
+              --arg name "$NAME" \
+              --arg body "$BODY" \
+              '{access_token: $token, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
+
+            RESP=$(curl -sS -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
+
+            RELEASE_ID=$(echo "$RESP" | jq -r '.id // empty')
+            if [ -z "$RELEASE_ID" ]; then
+              echo "跳过 $TAG（可能已存在或创建失败），返回信息: $RESP"
+              continue
+            fi
+
+            # 2. 下载该版本的 GitHub Release 附件并上传到 Gitee
+            rm -rf /tmp/gh_assets && mkdir -p /tmp/gh_assets
+            gh release download "$TAG" --repo "${{ github.repository }}" -D /tmp/gh_assets || true
+
+            for FILE in /tmp/gh_assets/*; do
+              [ -f "$FILE" ] || continue
+              echo "上传附件: $(basename "$FILE")"
+              curl -sS -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RELEASE_ID}/attach_files" \
+                -F "access_token=${GITEE_TOKEN}" \
+                -F "file=@${FILE}" > /dev/null
+            done
+          done
