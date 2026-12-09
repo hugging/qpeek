@@ -120,3 +120,37 @@ jobs:
           files: |
             dist/qpeek-windows-x64-lite.zip
             dist/qpeek-windows-x64-full.zip
+
+sync-gitee-release:
+    name: Sync Release to Gitee
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: qpeek-windows-x64-releases
+          path: dist
+
+      - name: Mirror Tag to Gitee
+        uses: wearerequired/git-mirror-action@master
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+        with:
+          source-repo: "git@github.com:hugging/qpeek.git"
+          destination-repo: "git@gitee.com:hugging/qpeek.git"
+
+      - name: Publish Gitee Release
+        uses: yanglbme/gitee-release-action@v1.0.2
+        with:
+          gitee_owner: hugging
+          gitee_repo: qpeek
+          gitee_token: ${{ secrets.GITEE_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          release_title: Release ${{ github.ref_name }}
+          release_body: "自动同步自 GitHub Release (${{ github.ref_name }})"
+          files: |
+            dist/qpeek-windows-x64-lite.zip
+            dist/qpeek-windows-x64-full.zip
