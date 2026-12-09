@@ -134,6 +134,21 @@ sync-gitee-release:
           name: qpeek-windows-x64-releases
           path: dist
 
+      - name: Fetch GitHub Release notes
+        id: gh_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY=$(gh release view "${{ github.ref_name }}" --json body --jq .body)
+          if [ -z "$BODY" ]; then
+            BODY="自动同步自 GitHub Release (${{ github.ref_name }})"
+          fi
+          {
+            echo "body<<EOF_RELEASE_NOTES"
+            echo "$BODY"
+            echo "EOF_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Mirror Tag to Gitee
         uses: wearerequired/git-mirror-action@master
         env:
@@ -150,7 +165,7 @@ sync-gitee-release:
           gitee_token: ${{ secrets.GITEE_TOKEN }}
           tag_name: ${{ github.ref_name }}
           release_title: Release ${{ github.ref_name }}
-          release_body: "自动同步自 GitHub Release (${{ github.ref_name }})"
+          release_body: ${{ steps.gh_release.outputs.body }}
           files: |
             dist/qpeek-windows-x64-lite.zip
             dist/qpeek-windows-x64-full.zip
