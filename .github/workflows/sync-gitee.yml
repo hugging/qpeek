@@ -1,0 +1,18 @@
+name: Sync Code to Gitee
+
+on:
+  push:
+    branches: [ "main" ] # 如果是 master 分支请改为 master
+    tags: [ "v*" ]       # 推送版本号标签时也同步过去
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror to Gitee
+        uses: wearerequired/git-mirror-action@master
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+        with:
+          source-repo: "git@github.com:hugging/qpeek.git"
+          destination-repo: "git@gitee.com:hugging/qpeek.git"
