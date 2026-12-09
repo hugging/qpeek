@@ -150,7 +150,7 @@ sync-gitee-release:
           gitee_token: ${{ secrets.GITEE_TOKEN }}
           tag_name: ${{ github.ref_name }}
           release_title: Release ${{ github.ref_name }}
-          release_body: "×Ô¶¯Í¬²½×Ô GitHub Release (${{ github.ref_name }})"
+          release_body: "è‡ªåŠ¨åŒæ­¥è‡ª GitHub Release (${{ github.ref_name }})"
           files: |
             dist/qpeek-windows-x64-lite.zip
             dist/qpeek-windows-x64-full.zip

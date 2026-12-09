@@ -2,8 +2,8 @@ name: Sync Code to Gitee
 
 on:
   push:
-    branches: [ "main" ] # Èç¹ûÊÇ master ·ÖÖ§Çë¸ÄÎª master
-    tags: [ "v*" ]       # ÍÆËÍ°æ±¾ºÅ±êÇ©Ê±Ò²Í¬²½¹ıÈ¥
+    branches: [ "main" ] # å¦‚æœæ˜¯ master åˆ†æ”¯è¯·æ”¹ä¸º master
+    tags: [ "v*" ]       # æ¨é€ç‰ˆæœ¬å·æ ‡ç­¾æ—¶ä¹ŸåŒæ­¥è¿‡å»
 
 jobs:
   sync:
