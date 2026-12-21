@@ -1,7 +1,40 @@
+use std::ffi::{c_char, c_int, c_void, CStr};
+
 use hdf5_metno::filters::Filter;
-use hdf5_metno::types::{FloatSize, IntSize, TypeDescriptor, VarLenAscii, VarLenUnicode};
-use hdf5_metno::{Attribute, Dataset};
-use qpeek_core::{decode_bytes_utf8_or_gbk, KeyValueAttr};
+use hdf5_metno::sync::sync;
+use hdf5_metno::types::{FloatSize, IntSize, TypeDescriptor};
+use hdf5_metno::{Attribute, Dataset, Datatype};
+use hdf5_metno_sys::h5i::hid_t;
+use qpeek_core::{decode_bytes_utf8_or_gbk, truncate_utf8_preview, KeyValueAttr};
+
+extern "C" {
+    fn qpeek_h5t_reclaim_attr_vlen(
+        mem_type_id: hid_t,
+        space_id: hid_t,
+        buf: *mut c_void,
+    ) -> c_int;
+}
+
+const MAX_ATTR_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ATTR_VLEN_ELEMS: usize = 100_000;
+
+struct AttrVlenGuard<'a> {
+    armed: bool,
+    mem_type_id: hid_t,
+    space_id: hid_t,
+    ptrs: &'a mut [*const c_char],
+}
+
+impl Drop for AttrVlenGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mem_type_id = self.mem_type_id;
+            let space_id = self.space_id;
+            let ptr = self.ptrs.as_mut_ptr().cast();
+            let _ = sync(|| unsafe { qpeek_h5t_reclaim_attr_vlen(mem_type_id, space_id, ptr) });
+        }
+    }
+}
 
 const HEADER_ATTR_CANDIDATES: &[&str] = &[
     "columns",
@@ -12,13 +45,19 @@ const HEADER_ATTR_CANDIDATES: &[&str] = &[
     "headers",
 ];
 
-/// Reads all attributes attached to an HDF5 dataset for `[Schema & Meta]` display.
-pub fn read_dataset_attributes(ds: &Dataset) -> Vec<KeyValueAttr> {
+/// Single-pass attribute inspection returning both `[Schema & Meta]` attributes and any column
+/// header list (`columns` / `names` / `fields` / ...) without querying `H5A` twice.
+pub fn read_dataset_attributes_and_headers(
+    ds: &Dataset,
+    expected_cols: usize,
+) -> (Vec<KeyValueAttr>, Option<Vec<String>>) {
     let Ok(names) = ds.attr_names() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
     let mut out = Vec::with_capacity(names.len());
+    let mut parsed_strings: Vec<(String, Vec<String>)> = Vec::new();
+
     for name in names {
         let Ok(attr) = ds.attr(&name) else {
             continue;
@@ -30,63 +69,76 @@ pub fn read_dataset_attributes(ds: &Dataset) -> Vec<KeyValueAttr> {
             .map(|td| format_type_descriptor_short(&td))
             .unwrap_or_else(|| "unknown".to_string());
 
-        let value = format_attribute_value(&attr);
+        let value = if let Some(strs) = read_string_list_attr(&attr) {
+            let preview = format_preview_list(&strs);
+            if HEADER_ATTR_CANDIDATES
+                .iter()
+                .any(|cand| name.eq_ignore_ascii_case(cand))
+            {
+                parsed_strings.push((name.clone(), strs));
+            }
+            preview
+        } else {
+            format_non_string_attribute_value(&attr)
+        };
+
         out.push(KeyValueAttr {
             key: name,
             dtype: dtype_str,
             value,
         });
     }
-    out
-}
 
-/// Checks Dataset Attributes (`columns / names / fields / ...`) for string arrays or delimited strings
-/// to label 1D/2D/3D matrix columns instead of falling back to `col_0..col_n`.
-pub fn extract_column_names_from_attrs(ds: &Dataset, expected_cols: usize) -> Option<Vec<String>> {
-    let names = ds.attr_names().ok()?;
-
-    for candidate in HEADER_ATTR_CANDIDATES {
-        let Some(actual_name) = names
-            .iter()
-            .find(|n| n.eq_ignore_ascii_case(candidate))
-        else {
-            continue;
-        };
-        let Ok(attr) = ds.attr(actual_name) else {
-            continue;
-        };
-        if let Some(cols) = read_string_list_attr(&attr) {
-            if cols.len() == expected_cols {
-                return Some(cols);
-            }
-            // Handle single scalar string like "ts,open,high,low,close" or JSON `["open","close"]`
-            if cols.len() == 1 && expected_cols > 1 {
-                let single = cols[0].trim();
-                let split: Vec<String> = if single.starts_with('[') && single.ends_with(']') {
-                    single
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                } else {
-                    single
-                        .split([',', ';', '\t'])
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                if split.len() == expected_cols {
-                    return Some(split);
+    let mut resolved_headers = None;
+    if expected_cols > 0 {
+        for candidate in HEADER_ATTR_CANDIDATES {
+            if let Some((_, cols)) = parsed_strings
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(candidate))
+            {
+                if let Some(matched) = match_header_list(cols, expected_cols) {
+                    resolved_headers = Some(matched);
+                    break;
                 }
             }
+        }
+    }
+
+    (out, resolved_headers)
+}
+
+fn match_header_list(cols: &[String], expected_cols: usize) -> Option<Vec<String>> {
+    if cols.len() == expected_cols {
+        return Some(cols.to_vec());
+    }
+    if cols.len() == 1 && expected_cols > 1 {
+        let single = cols[0].trim();
+        let split: Vec<String> = if single.starts_with('[') && single.ends_with(']') {
+            single
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            single
+                .split([',', ';', '\t'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        if split.len() == expected_cols {
+            return Some(split);
         }
     }
     None
 }
 
-/// Reads an attribute whose elements are fixed-length or variable-length ASCII/Unicode strings.
+/// Safely reads an attribute whose elements are fixed-length or variable-length ASCII/Unicode strings.
+///
+/// Never uses `VarLenUnicode::as_str()` / `VarLenAscii::as_str()` (which call `from_utf8_unchecked`
+/// on raw disk bytes and cause Undefined Behavior on GBK-encoded Chinese C++/CTP attributes).
 pub fn read_string_list_attr(attr: &Attribute) -> Option<Vec<String>> {
     let dtype = attr.dtype().ok()?;
     let desc = dtype.to_descriptor().ok()?;
@@ -96,21 +148,52 @@ pub fn read_string_list_attr(attr: &Attribute) -> Option<Vec<String>> {
     }
 
     match desc {
-        TypeDescriptor::VarLenUnicode => attr
-            .read_raw::<VarLenUnicode>()
-            .ok()
-            .map(|vals| vals.into_iter().map(|s| s.as_str().to_string()).collect()),
-        TypeDescriptor::VarLenAscii => attr
-            .read_raw::<VarLenAscii>()
-            .ok()
-            .map(|vals| vals.into_iter().map(|s| s.as_str().to_string()).collect()),
+        TypeDescriptor::VarLenUnicode | TypeDescriptor::VarLenAscii => {
+            if total_elems > MAX_ATTR_VLEN_ELEMS {
+                return None;
+            }
+            let mem_dtype = Datatype::from_descriptor(&desc).ok()?;
+            let space = attr.space().ok()?;
+            let mut ptrs: Vec<*const c_char> = vec![std::ptr::null(); total_elems];
+            let mut guard = AttrVlenGuard {
+                armed: false,
+                mem_type_id: mem_dtype.id(),
+                space_id: space.id(),
+                ptrs: &mut ptrs,
+            };
+            let ok = sync(|| unsafe {
+                hdf5_metno_sys::h5a::H5Aread(
+                    attr.id(),
+                    mem_dtype.id(),
+                    guard.ptrs.as_mut_ptr().cast(),
+                ) >= 0
+            });
+            if !ok {
+                return None;
+            }
+            guard.armed = true;
+            let mut out = Vec::with_capacity(total_elems);
+            for &p in guard.ptrs.iter() {
+                if p.is_null() {
+                    out.push(String::new());
+                } else {
+                    let bytes = unsafe { CStr::from_ptr(p).to_bytes() };
+                    out.push(decode_bytes_utf8_or_gbk(bytes).into_owned());
+                }
+            }
+            drop(guard);
+            Some(out)
+        }
         TypeDescriptor::FixedAscii(len) | TypeDescriptor::FixedUnicode(len) => {
             if len == 0 {
-                return Some(vec![String::new(); total_elems]);
+                return Some(vec![String::new(); total_elems.min(MAX_ATTR_VLEN_ELEMS)]);
             }
             let total_bytes = total_elems.checked_mul(len)?;
+            if total_bytes > MAX_ATTR_ALLOC_BYTES {
+                return None;
+            }
             let mut raw = vec![0u8; total_bytes];
-            let ok = hdf5_metno::sync::sync(|| unsafe {
+            let ok = sync(|| unsafe {
                 hdf5_metno_sys::h5a::H5Aread(attr.id(), dtype.id(), raw.as_mut_ptr().cast()) >= 0
             });
             if !ok {
@@ -126,11 +209,7 @@ pub fn read_string_list_attr(attr: &Attribute) -> Option<Vec<String>> {
     }
 }
 
-fn format_attribute_value(attr: &Attribute) -> String {
-    if let Some(strs) = read_string_list_attr(attr) {
-        return format_preview_list(&strs);
-    }
-
+fn format_non_string_attribute_value(attr: &Attribute) -> String {
     let Ok(dtype) = attr.dtype() else {
         return "<unreadable>".to_string();
     };
@@ -179,10 +258,35 @@ fn format_attribute_value(attr: &Attribute) -> String {
             .read_raw::<f64>()
             .map(|v| format_preview_list(&v.iter().map(ToString::to_string).collect::<Vec<_>>()))
             .unwrap_or_else(|_| "<f64 error>".to_string()),
-        TypeDescriptor::Boolean => attr
-            .read_raw::<bool>()
-            .map(|v| format_preview_list(&v.iter().map(ToString::to_string).collect::<Vec<_>>()))
-            .unwrap_or_else(|_| "<bool error>".to_string()),
+        TypeDescriptor::Boolean => {
+            // Read into `Vec<u8>` (never `Vec<bool>`) so C truthy bytes like `0xFF` or `2` never trigger Rust UB!
+            let n = attr.size();
+            if n == 0 {
+                return "[]".to_string();
+            }
+            let Ok(u8_dt) = Datatype::from_descriptor(&TypeDescriptor::Boolean) else {
+                return "<bool error>".to_string();
+            };
+            let step = u8_dt.size().max(1);
+            let Some(total_bytes) = n.checked_mul(step) else {
+                return "<bool too large>".to_string();
+            };
+            if total_bytes > MAX_ATTR_ALLOC_BYTES {
+                return format!("<bool[{n}]>");
+            }
+            let mut raw = vec![0u8; total_bytes];
+            let ok = sync(|| unsafe {
+                hdf5_metno_sys::h5a::H5Aread(attr.id(), u8_dt.id(), raw.as_mut_ptr().cast()) >= 0
+            });
+            if !ok {
+                return "<bool error>".to_string();
+            }
+            let strs: Vec<String> = raw
+                .chunks_exact(step)
+                .map(|c| if c.iter().any(|&b| b != 0) { "true" } else { "false" }.to_string())
+                .collect();
+            format_preview_list(&strs)
+        }
         other => format!("<{}>", format_type_descriptor_short(&other)),
     }
 }
@@ -192,12 +296,7 @@ fn format_preview_list(items: &[String]) -> String {
         return "[]".to_string();
     }
     if items.len() == 1 {
-        let s = &items[0];
-        return if s.len() > 240 {
-            format!("{}... ({} chars)", s.chars().take(237).collect::<String>(), s.len())
-        } else {
-            s.clone()
-        };
+        return truncate_utf8_preview(&items[0], 237, true);
     }
     let max_show = 16;
     if items.len() <= max_show {

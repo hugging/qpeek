@@ -47,7 +47,15 @@ pub enum TimestampEncoding {
     EpochMicros,
     /// 19-digit Unix Epoch nanoseconds (`ns`)
     EpochNanos,
-    /// Days since Unix Epoch `1970-01-01` (Parquet/Arrow `Date32`)
+    /// Timezone-naive wall-clock civil seconds since `1970-01-01 00:00:00` (e.g. Arrow `Timestamp(Second, None)`, NumPy `datetime64[s]`)
+    CivilSec,
+    /// Timezone-naive wall-clock civil milliseconds since `1970-01-01 00:00:00`
+    CivilMillis,
+    /// Timezone-naive wall-clock civil microseconds since `1970-01-01 00:00:00`
+    CivilMicros,
+    /// Timezone-naive wall-clock civil nanoseconds since `1970-01-01 00:00:00`
+    CivilNanos,
+    /// Days since Unix Epoch `1970-01-01` (Parquet/Arrow `Date32`, DuckDB `DATE`)
     EpochDays,
     /// 8-digit decimal calendar `YYYYMMDD`
     CalendarDate8,
@@ -523,8 +531,6 @@ pub fn format_timestamp_i64(value: i64, encoding: TimestampEncoding, tz: Display
         TimestampEncoding::EpochNanos => {
             let secs = value.div_euclid(1_000_000_000);
             let ns = value.rem_euclid(1_000_000_000) as u32;
-            // Trim .000000000 to milliseconds or seconds if trailing zeros? Keep exact precision
-            // for explicit EpochNanos, or clean trailing 000 groups if millisecond-aligned:
             if ns == 0 {
                 format_epoch_parts(secs, 0, 0, tz)
             } else if ns % 1_000_000 == 0 {
@@ -533,6 +539,30 @@ pub fn format_timestamp_i64(value: i64, encoding: TimestampEncoding, tz: Display
                 format_epoch_parts(secs, ns, 6, tz)
             } else {
                 format_epoch_parts(secs, ns, 9, tz)
+            }
+        }
+        TimestampEncoding::CivilSec => format_epoch_parts(value, 0, 0, DisplayTimezone::Utc),
+        TimestampEncoding::CivilMillis => {
+            let secs = value.div_euclid(1_000);
+            let ms = value.rem_euclid(1_000) as u32;
+            format_epoch_parts(secs, ms * 1_000_000, 3, DisplayTimezone::Utc)
+        }
+        TimestampEncoding::CivilMicros => {
+            let secs = value.div_euclid(1_000_000);
+            let us = value.rem_euclid(1_000_000) as u32;
+            format_epoch_parts(secs, us * 1_000, 6, DisplayTimezone::Utc)
+        }
+        TimestampEncoding::CivilNanos => {
+            let secs = value.div_euclid(1_000_000_000);
+            let ns = value.rem_euclid(1_000_000_000) as u32;
+            if ns == 0 {
+                format_epoch_parts(secs, 0, 0, DisplayTimezone::Utc)
+            } else if ns % 1_000_000 == 0 {
+                format_epoch_parts(secs, ns, 3, DisplayTimezone::Utc)
+            } else if ns % 1_000 == 0 {
+                format_epoch_parts(secs, ns, 6, DisplayTimezone::Utc)
+            } else {
+                format_epoch_parts(secs, ns, 9, DisplayTimezone::Utc)
             }
         }
         TimestampEncoding::EpochDays => {
@@ -769,6 +799,22 @@ pub fn format_f32_value(value: f32, raw_mode: bool) -> (String, Option<ValueBadg
     }
 }
 
+/// Truncates a UTF-8 string safely on character boundaries (never panicking on multi-byte CJK chars).
+/// If `s` exceeds `max_chars` Unicode scalar values, truncates to `keep_chars` and appends `suffix_with_byte_len`.
+pub fn truncate_utf8_preview(s: &str, max_chars: usize, include_byte_len: bool) -> String {
+    let mut char_indices = s.char_indices();
+    if let Some((byte_cut, _)) = char_indices.nth(max_chars) {
+        let prefix = &s[..byte_cut];
+        if include_byte_len {
+            format!("{prefix}... ({} bytes)", s.len())
+        } else {
+            format!("{prefix}...")
+        }
+    } else {
+        s.to_string()
+    }
+}
+
 /// Formats any `CellRef` using its `ColumnSchema` and user `FormatOptions`.
 pub fn format_cell(cell: CellRef<'_>, schema: &ColumnSchema, opts: FormatOptions) -> FormattedCell {
     match cell {
@@ -784,7 +830,7 @@ pub fn format_cell(cell: CellRef<'_>, schema: &ColumnSchema, opts: FormatOptions
         },
         CellRef::Int64(v) => {
             if !opts.raw_mode {
-                if let Some(enc) = schema.inferred_timestamp {
+                if let Some(enc) = schema.effective_timestamp_encoding() {
                     return FormattedCell {
                         text: format_timestamp_i64(v, enc, opts.timezone),
                         badge: None,
@@ -800,7 +846,7 @@ pub fn format_cell(cell: CellRef<'_>, schema: &ColumnSchema, opts: FormatOptions
         }
         CellRef::UInt64(v) => {
             if !opts.raw_mode {
-                if let (Some(enc), Ok(vi64)) = (schema.inferred_timestamp, i64::try_from(v)) {
+                if let (Some(enc), Ok(vi64)) = (schema.effective_timestamp_encoding(), i64::try_from(v)) {
                     return FormattedCell {
                         text: format_timestamp_i64(vi64, enc, opts.timezone),
                         badge: None,
@@ -817,7 +863,7 @@ pub fn format_cell(cell: CellRef<'_>, schema: &ColumnSchema, opts: FormatOptions
         CellRef::Float64(v) => {
             if !opts.raw_mode && v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0
             {
-                if let Some(enc) = schema.inferred_timestamp {
+                if let Some(enc) = schema.effective_timestamp_encoding() {
                     return FormattedCell {
                         text: format_timestamp_i64(v as i64, enc, opts.timezone),
                         badge: None,
@@ -1190,5 +1236,77 @@ mod tests {
             format_f64_value(f64::NEG_INFINITY, false),
             ("-Inf".to_string(), Some(ValueBadge::NegInf))
         );
+    }
+
+    #[test]
+    fn civil_timestamps_ignore_timezone_toggle_and_compact_strings_and_utf8_truncation_are_safe() {
+        use crate::{ColumnData, ColumnRole, CompactStringBuilder, LogicalType};
+
+        // 1. Timezone-naive CivilMillis displays identical wall-clock calendar time in UTC+8 and UTC
+        let civil_ms: i64 = 1_796_377_170_500; // 2026-12-04 09:39:30.500 civil epoch
+        let civil_schema = sample_schema("dt_naive", Some(TimestampEncoding::CivilMillis));
+        let utc8 = FormatOptions {
+            raw_mode: false,
+            timezone: DisplayTimezone::UtcPlus8,
+        };
+        let utc0 = FormatOptions {
+            raw_mode: false,
+            timezone: DisplayTimezone::Utc,
+        };
+        assert_eq!(
+            format_cell(CellRef::Int64(civil_ms), &civil_schema, utc8).text,
+            "2026-12-04 09:39:30.500"
+        );
+        assert_eq!(
+            format_cell(CellRef::Int64(civil_ms), &civil_schema, utc0).text,
+            "2026-12-04 09:39:30.500"
+        );
+
+        // Whereas timezone-aware EpochMillis shifts by +8h when toggled
+        let epoch_schema = sample_schema("dt_tz", Some(TimestampEncoding::EpochMillis));
+        assert_eq!(
+            format_cell(CellRef::Int64(civil_ms), &epoch_schema, utc0).text,
+            "2026-12-04 09:39:30.500"
+        );
+        assert_eq!(
+            format_cell(CellRef::Int64(civil_ms), &epoch_schema, utc8).text,
+            "2026-12-04 17:39:30.500"
+        );
+
+        // 2. LogicalType::Date without explicit `inferred_timestamp` still formats via `effective_timestamp_encoding`
+        let date_schema = ColumnSchema {
+            index: 0,
+            name: "trade_date".to_string(),
+            raw_type: "DATE".to_string(),
+            logical_type: LogicalType::Date32,
+            role: ColumnRole::Regular,
+            nullable: false,
+            frozen_by_default: false,
+            inferred_timestamp: None,
+            stats: None,
+        };
+        assert_eq!(
+            format_cell(CellRef::Int64(20_791), &date_schema, utc8).text,
+            "2026-12-04"
+        );
+
+        // 3. UTF-8 char-boundary-safe truncation on multi-byte CJK text
+        let cjk = "量化行情数据测试_螺纹钢主力合约RB2605";
+        let preview = truncate_utf8_preview(cjk, 8, true);
+        assert!(preview.starts_with("量化行情数据测试... ("));
+
+        // 4. CompactStringBuilder + ValidityBitmap round-trip
+        let mut builder = CompactStringBuilder::with_capacity(4, 32);
+        builder.push_str("IF2612");
+        builder.push_null();
+        builder.push_str("IM2612");
+        builder.push_str("");
+        let col = builder.finish();
+        assert!(matches!(col, ColumnData::CompactStrings { .. }));
+        assert_eq!(col.len(), 4);
+        assert_eq!(col.cell_at(0), CellRef::Str("IF2612"));
+        assert_eq!(col.cell_at(1), CellRef::Null);
+        assert_eq!(col.cell_at(2), CellRef::Str("IM2612"));
+        assert_eq!(col.cell_at(3), CellRef::Str(""));
     }
 }

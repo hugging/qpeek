@@ -1,16 +1,22 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type,
-    Int16Type, Int32Type, Int64Type, Int8Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    ArrowDictionaryKeyType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type,
+    Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt16Type, UInt32Type,
     UInt64Type, UInt8Type,
 };
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, DictionaryArray, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
-use qpeek_core::{ColumnData, LogicalType, TimestampEncoding};
+use qpeek_core::{
+    CellRef, ColumnData, CompactStringBuilder, LogicalType, TimestampEncoding,
+};
 
 /// Maps an Arrow `DataType` into `qpeek_core::LogicalType` and optional explicit `TimestampEncoding`.
+///
+/// Timezone-naive `Timestamp(unit, None)` and `Date64` use `Civil*` encodings (preserving literal
+/// wall-clock calendar timestamps without adding an extra `+8h` shift), while timezone-aware
+/// `Timestamp(unit, Some(tz))` uses `Epoch*` encodings controlled by the UI `UTC+8 / UTC` toggle.
 pub fn map_arrow_type(dt: &DataType) -> (LogicalType, Option<TimestampEncoding>) {
     match dt {
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
@@ -23,20 +29,26 @@ pub fn map_arrow_type(dt: &DataType) -> (LogicalType, Option<TimestampEncoding>)
         DataType::Float64 => (LogicalType::Float64, None),
         DataType::Boolean => (LogicalType::Boolean, None),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (LogicalType::Utf8, None),
+        DataType::Time32(_) | DataType::Time64(_) => (LogicalType::Utf8, None),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
             (LogicalType::VarBytes, None)
         }
         DataType::FixedSizeBinary(n) => (LogicalType::FixedBytes((*n).max(0) as usize), None),
         DataType::Timestamp(unit, tz) => {
-            let enc = match unit {
-                TimeUnit::Second => TimestampEncoding::EpochSec,
-                TimeUnit::Millisecond => TimestampEncoding::EpochMillis,
-                TimeUnit::Microsecond => TimestampEncoding::EpochMicros,
-                TimeUnit::Nanosecond => TimestampEncoding::EpochNanos,
+            let has_tz = tz.as_ref().is_some_and(|s| !s.trim().is_empty());
+            let enc = match (unit, has_tz) {
+                (TimeUnit::Second, true) => TimestampEncoding::EpochSec,
+                (TimeUnit::Millisecond, true) => TimestampEncoding::EpochMillis,
+                (TimeUnit::Microsecond, true) => TimestampEncoding::EpochMicros,
+                (TimeUnit::Nanosecond, true) => TimestampEncoding::EpochNanos,
+                (TimeUnit::Second, false) => TimestampEncoding::CivilSec,
+                (TimeUnit::Millisecond, false) => TimestampEncoding::CivilMillis,
+                (TimeUnit::Microsecond, false) => TimestampEncoding::CivilMicros,
+                (TimeUnit::Nanosecond, false) => TimestampEncoding::CivilNanos,
             };
             (
                 LogicalType::TimestampNs {
-                    tz: tz.as_ref().map(|s| s.to_string()),
+                    tz: has_tz.then(|| tz.as_ref().unwrap().to_string()),
                 },
                 Some(enc),
             )
@@ -44,7 +56,7 @@ pub fn map_arrow_type(dt: &DataType) -> (LogicalType, Option<TimestampEncoding>)
         DataType::Date32 => (LogicalType::Date32, Some(TimestampEncoding::EpochDays)),
         DataType::Date64 => (
             LogicalType::TimestampNs { tz: None },
-            Some(TimestampEncoding::EpochMillis),
+            Some(TimestampEncoding::CivilMillis),
         ),
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => (LogicalType::Utf8, None),
         DataType::Dictionary(_, value_type) => map_arrow_type(value_type),
@@ -65,13 +77,26 @@ fn validity_from_array(arr: &dyn Array) -> Option<Vec<bool>> {
     Some(v)
 }
 
-fn format_i128_decimal(val: i128, scale: i8) -> String {
-    if scale <= 0 {
-        let factor = 10_i128.saturating_pow((-scale) as u32);
-        return val.saturating_mul(factor).to_string();
+pub(crate) fn format_scaled_integer_digits(raw_str: &str, scale: i8) -> String {
+    let (neg, abs_digits) = match raw_str.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw_str),
+    };
+    if abs_digits == "0" {
+        return "0".to_string();
     }
-    let neg = val < 0;
-    let abs_digits = val.unsigned_abs().to_string();
+    if scale <= 0 {
+        let trailing_zeros = i32::from(scale).unsigned_abs() as usize;
+        let mut out = String::with_capacity(abs_digits.len() + trailing_zeros + usize::from(neg));
+        if neg {
+            out.push('-');
+        }
+        out.push_str(abs_digits);
+        for _ in 0..trailing_zeros {
+            out.push('0');
+        }
+        return out;
+    }
     let scale_usize = scale as usize;
     let body = if abs_digits.len() <= scale_usize {
         let zeros = "0".repeat(scale_usize - abs_digits.len());
@@ -87,12 +112,17 @@ fn format_i128_decimal(val: i128, scale: i8) -> String {
     }
 }
 
+pub(crate) fn format_i128_decimal(val: i128, scale: i8) -> String {
+    format_scaled_integer_digits(&val.to_string(), scale)
+}
+
 fn format_time_of_day_ns(nanos: i64, subsec_digits: u8) -> String {
     let total_secs = nanos.div_euclid(1_000_000_000);
     let sub_ns = nanos.rem_euclid(1_000_000_000);
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
+    let h = total_secs.div_euclid(3600);
+    let rem = total_secs.rem_euclid(3600);
+    let m = rem / 60;
+    let s = rem % 60;
     match subsec_digits {
         0 => format!("{h:02}:{m:02}:{s:02}"),
         3 => format!("{h:02}:{m:02}:{s:02}.{:03}", sub_ns / 1_000_000),
@@ -237,94 +267,93 @@ pub fn arrow_array_to_column_data(arr: &ArrayRef) -> ColumnData {
         }
         DataType::Time32(TimeUnit::Second) => {
             let a = arr.as_primitive::<Time32SecondType>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format_time_of_day_ns(i64::from(a.value(i)) * 1_000_000_000, 0)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 8);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_time_of_day_ns(
+                        i64::from(a.value(i)) * 1_000_000_000,
+                        0,
+                    ));
+                }
+            }
+            b.finish()
         }
         DataType::Time32(TimeUnit::Millisecond) => {
             let a = arr.as_primitive::<Time32MillisecondType>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format_time_of_day_ns(i64::from(a.value(i)) * 1_000_000, 3)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_time_of_day_ns(
+                        i64::from(a.value(i)) * 1_000_000,
+                        3,
+                    ));
+                }
+            }
+            b.finish()
         }
         DataType::Time64(TimeUnit::Microsecond) => {
             let a = arr.as_primitive::<Time64MicrosecondType>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format_time_of_day_ns(a.value(i) * 1_000, 6)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 15);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_time_of_day_ns(a.value(i).saturating_mul(1_000), 6));
+                }
+            }
+            b.finish()
         }
         DataType::Time64(TimeUnit::Nanosecond) => {
             let a = arr.as_primitive::<Time64NanosecondType>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format_time_of_day_ns(a.value(i), 9)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 18);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_time_of_day_ns(a.value(i), 9));
+                }
+            }
+            b.finish()
         }
         DataType::Utf8 => {
             let a = arr.as_string::<i32>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        a.value(i).to_string()
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(a.value(i));
+                }
+            }
+            b.finish()
         }
         DataType::LargeUtf8 => {
             let a = arr.as_string::<i64>();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        a.value(i).to_string()
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(a.value(i));
+                }
+            }
+            b.finish()
         }
         DataType::Utf8View => {
             let a = arr.as_string_view();
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        a.value(i).to_string()
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(a.value(i));
+                }
+            }
+            b.finish()
         }
         DataType::Binary => {
             let a = arr.as_binary::<i32>();
@@ -381,136 +410,464 @@ pub fn arrow_array_to_column_data(arr: &ArrayRef) -> ColumnData {
         DataType::Decimal128(_, scale) => {
             let a = arr.as_primitive::<Decimal128Type>();
             let scale = *scale;
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format_i128_decimal(a.value(i), scale)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 14);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_i128_decimal(a.value(i), scale));
+                }
+            }
+            b.finish()
         }
         DataType::Decimal256(_, scale) => {
             let a = arr.as_primitive::<Decimal256Type>();
             let scale = *scale;
-            let values = (0..len)
-                .map(|i| {
-                    if a.is_null(i) {
-                        String::new()
-                    } else {
-                        format!("{:?}e-{}", a.value(i), scale)
-                    }
-                })
-                .collect();
-            ColumnData::Strings { values, validity }
+            let mut b = CompactStringBuilder::with_capacity(len, len * 18);
+            for i in 0..len {
+                if a.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&format_scaled_integer_digits(
+                        &a.value(i).to_string(),
+                        scale,
+                    ));
+                }
+            }
+            b.finish()
         }
-        DataType::Dictionary(key_dt, _) => convert_dictionary_array(arr, key_dt, validity),
+        DataType::Dictionary(key_dt, _) => convert_dictionary_array(arr, key_dt),
         other => {
             let tag = format!("<{other:?}>");
-            ColumnData::Strings {
-                values: vec![tag; len],
-                validity,
+            let mut b = CompactStringBuilder::with_capacity(len, len * tag.len());
+            for i in 0..len {
+                if arr.is_null(i) {
+                    b.push_null();
+                } else {
+                    b.push_str(&tag);
+                }
             }
+            b.finish()
         }
     }
 }
 
-fn convert_dictionary_array(
-    arr: &ArrayRef,
-    key_dt: &DataType,
-    validity: Option<Vec<bool>>,
-) -> ColumnData {
+/// Extracts `Option<usize>` dictionary indices across all 8 Arrow integer dictionary key types,
+/// validating both key nullability and target dictionary entry nullability without eagerly
+/// materializing unused dictionary entries.
+fn extract_dict_indices<K: ArrowDictionaryKeyType>(
+    d: &DictionaryArray<K>,
+    dict_len: usize,
+    dict_values: &dyn Array,
+) -> Vec<Option<usize>>
+where
+    K::Native: TryInto<usize> + Copy,
+{
+    let len = d.len();
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if d.is_null(i) {
+            out.push(None);
+            continue;
+        }
+        match d.keys().value(i).try_into() {
+            Ok(idx) if idx < dict_len && !dict_values.is_null(idx) => out.push(Some(idx)),
+            _ => out.push(None),
+        }
+    }
+    out
+}
+
+fn convert_dictionary_array(arr: &ArrayRef, key_dt: &DataType) -> ColumnData {
     let len = arr.len();
-    let keys: Option<Vec<Option<usize>>> = match key_dt {
+    let (indices, values_ref): (Vec<Option<usize>>, &ArrayRef) = match key_dt {
         DataType::Int8 => {
             let d = arr.as_dictionary::<Int8Type>();
-            let vals = arrow_array_to_column_data(d.values());
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                if d.is_null(i) {
-                    out.push(String::new());
-                } else {
-                    let k = d.keys().value(i) as usize;
-                    out.push(format_col_value_plain(&vals, k));
-                }
-            }
-            return ColumnData::Strings {
-                values: out,
-                validity,
-            };
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
         }
         DataType::Int16 => {
             let d = arr.as_dictionary::<Int16Type>();
-            let vals = arrow_array_to_column_data(d.values());
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                if d.is_null(i) {
-                    out.push(String::new());
-                } else {
-                    let k = d.keys().value(i) as usize;
-                    out.push(format_col_value_plain(&vals, k));
-                }
-            }
-            return ColumnData::Strings {
-                values: out,
-                validity,
-            };
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
         }
         DataType::Int32 => {
             let d = arr.as_dictionary::<Int32Type>();
-            let vals = arrow_array_to_column_data(d.values());
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                if d.is_null(i) {
-                    out.push(String::new());
-                } else {
-                    let k = d.keys().value(i) as usize;
-                    out.push(format_col_value_plain(&vals, k));
-                }
-            }
-            return ColumnData::Strings {
-                values: out,
-                validity,
-            };
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
+        }
+        DataType::Int64 => {
+            let d = arr.as_dictionary::<Int64Type>();
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
+        }
+        DataType::UInt8 => {
+            let d = arr.as_dictionary::<UInt8Type>();
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
+        }
+        DataType::UInt16 => {
+            let d = arr.as_dictionary::<UInt16Type>();
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
         }
         DataType::UInt32 => {
             let d = arr.as_dictionary::<UInt32Type>();
-            let vals = arrow_array_to_column_data(d.values());
-            let mut out = Vec::with_capacity(len);
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
+        }
+        DataType::UInt64 => {
+            let d = arr.as_dictionary::<UInt64Type>();
+            (
+                extract_dict_indices(d, d.values().len(), d.values().as_ref()),
+                d.values(),
+            )
+        }
+        _ => {
+            let mut b = CompactStringBuilder::with_capacity(len, len * 6);
             for i in 0..len {
-                if d.is_null(i) {
-                    out.push(String::new());
+                if arr.is_null(i) {
+                    b.push_null();
                 } else {
-                    let k = d.keys().value(i) as usize;
-                    out.push(format_col_value_plain(&vals, k));
+                    b.push_str("<dict>");
                 }
             }
-            return ColumnData::Strings {
-                values: out,
-                validity,
-            };
+            return b.finish();
         }
-        _ => None,
     };
-    let _ = keys;
-    ColumnData::Strings {
-        values: vec!["<dict>".to_string(); len],
-        validity,
-    }
-}
 
-fn format_col_value_plain(col: &ColumnData, idx: usize) -> String {
-    match col.cell_at(idx) {
-        qpeek_core::CellRef::Null => String::new(),
-        qpeek_core::CellRef::Bool(b) => b.to_string(),
-        qpeek_core::CellRef::Int64(v) => v.to_string(),
-        qpeek_core::CellRef::UInt64(v) => v.to_string(),
-        qpeek_core::CellRef::Float64(v) => v.to_string(),
-        qpeek_core::CellRef::Float32(v) => v.to_string(),
-        qpeek_core::CellRef::Str(s) => s.to_string(),
-        qpeek_core::CellRef::Bytes(b) => qpeek_core::decode_bytes_utf8_or_gbk(b).into_owned(),
+    // Fast direct lookup on common string dictionaries WITHOUT converting the entire 50k+ dictionary!
+    match values_ref.data_type() {
+        DataType::Utf8 => {
+            let dict = values_ref.as_string::<i32>();
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for opt_k in indices {
+                match opt_k {
+                    Some(k) => b.push_str(dict.value(k)),
+                    None => b.push_null(),
+                }
+            }
+            return b.finish();
+        }
+        DataType::LargeUtf8 => {
+            let dict = values_ref.as_string::<i64>();
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for opt_k in indices {
+                match opt_k {
+                    Some(k) => b.push_str(dict.value(k)),
+                    None => b.push_null(),
+                }
+            }
+            return b.finish();
+        }
+        DataType::Utf8View => {
+            let dict = values_ref.as_string_view();
+            let mut b = CompactStringBuilder::with_capacity(len, len * 12);
+            for opt_k in indices {
+                match opt_k {
+                    Some(k) => b.push_str(dict.value(k)),
+                    None => b.push_null(),
+                }
+            }
+            return b.finish();
+        }
+        _ => {}
+    }
+
+    // Preserve exact typed `ColumnData` for numeric / date / timestamp dictionaries so dates format
+    // properly and numeric/timestamp dictionaries plot in `[Chart]` and color in heatmaps!
+    let mut any_null = false;
+    let mut validity = Vec::with_capacity(len);
+    for opt_k in &indices {
+        let valid = opt_k.is_some();
+        if !valid {
+            any_null = true;
+        }
+        validity.push(valid);
+    }
+    let val_mask = any_null.then_some(validity);
+
+    // Gather only the referenced dictionary slots via single-element slices if dictionary is huge,
+    // or direct array indexing for primitive types:
+    match values_ref.data_type() {
+        DataType::Float64 => {
+            let dict = values_ref.as_primitive::<Float64Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(f64::NAN, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Float64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Float16 => {
+            let dict = values_ref.as_primitive::<Float16Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(f32::NAN, |idx| dict.value(idx).to_f32()))
+                .collect();
+            ColumnData::Float32 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Float32 => {
+            let dict = values_ref.as_primitive::<Float32Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(f32::NAN, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Float32 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Boolean => {
+            let dict = values_ref.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let values = indices
+                .into_iter()
+                .map(|k| k.is_some_and(|idx| dict.value(idx)))
+                .collect();
+            ColumnData::Bool {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Int8 => {
+            let dict = values_ref.as_primitive::<Int8Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| i64::from(dict.value(idx))))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Int16 => {
+            let dict = values_ref.as_primitive::<Int16Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| i64::from(dict.value(idx))))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Int64 => {
+            let dict = values_ref.as_primitive::<Int64Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Int32 => {
+            let dict = values_ref.as_primitive::<Int32Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| i64::from(dict.value(idx))))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::UInt8 => {
+            let dict = values_ref.as_primitive::<UInt8Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| u64::from(dict.value(idx))))
+                .collect();
+            ColumnData::UInt64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::UInt16 => {
+            let dict = values_ref.as_primitive::<UInt16Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| u64::from(dict.value(idx))))
+                .collect();
+            ColumnData::UInt64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::UInt32 => {
+            let dict = values_ref.as_primitive::<UInt32Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| u64::from(dict.value(idx))))
+                .collect();
+            ColumnData::UInt64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::UInt64 => {
+            let dict = values_ref.as_primitive::<UInt64Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::UInt64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Binary => {
+            let dict = values_ref.as_binary::<i32>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or_else(Vec::new, |idx| dict.value(idx).to_vec()))
+                .collect();
+            ColumnData::Bytes {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::LargeBinary => {
+            let dict = values_ref.as_binary::<i64>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or_else(Vec::new, |idx| dict.value(idx).to_vec()))
+                .collect();
+            ColumnData::Bytes {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::BinaryView => {
+            let dict = values_ref.as_binary_view();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or_else(Vec::new, |idx| dict.value(idx).to_vec()))
+                .collect();
+            ColumnData::Bytes {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::FixedSizeBinary(_) => {
+            let dict = values_ref.as_fixed_size_binary();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or_else(Vec::new, |idx| dict.value(idx).to_vec()))
+                .collect();
+            ColumnData::Bytes {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Date32 => {
+            let dict = values_ref.as_primitive::<Date32Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| i64::from(dict.value(idx))))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Date64 => {
+            let dict = values_ref.as_primitive::<Date64Type>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            let dict = values_ref.as_primitive::<TimestampSecondType>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let dict = values_ref.as_primitive::<TimestampMillisecondType>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let dict = values_ref.as_primitive::<TimestampMicrosecondType>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            let dict = values_ref.as_primitive::<TimestampNanosecondType>();
+            let values = indices
+                .into_iter()
+                .map(|k| k.map_or(0, |idx| dict.value(idx)))
+                .collect();
+            ColumnData::Int64 {
+                values,
+                validity: val_mask,
+            }
+        }
+        _ => {
+            let converted_dict = arrow_array_to_column_data(values_ref);
+            let mut b = CompactStringBuilder::with_capacity(len, len * 10);
+            for opt_k in indices {
+                match opt_k {
+                    Some(k) => match converted_dict.cell_at(k) {
+                        CellRef::Null => b.push_null(),
+                        CellRef::Bool(v) => b.push_str(if v { "true" } else { "false" }),
+                        CellRef::Int64(v) => b.push_str(&v.to_string()),
+                        CellRef::UInt64(v) => b.push_str(&v.to_string()),
+                        CellRef::Float64(v) => b.push_str(&v.to_string()),
+                        CellRef::Float32(v) => b.push_str(&v.to_string()),
+                        CellRef::Str(s) => b.push_str(s),
+                        CellRef::Bytes(bytes) => {
+                            b.push_str(&qpeek_core::decode_bytes_utf8_or_gbk(bytes));
+                        }
+                    },
+                    None => b.push_null(),
+                }
+            }
+            b.finish()
+        }
     }
 }
 
@@ -527,16 +884,64 @@ pub fn batches_to_columns(batches: &[RecordBatch], num_cols: usize) -> Vec<Colum
             .collect();
     }
 
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let mut result = Vec::with_capacity(num_cols);
     for col_idx in 0..num_cols {
-        let mut combined = arrow_array_to_column_data(batches[0].column(col_idx));
-        for batch in &batches[1..] {
-            let next = arrow_array_to_column_data(batch.column(col_idx));
-            append_column_data(&mut combined, next);
+        let first = arrow_array_to_column_data(batches[0].column(col_idx));
+        if matches!(first, ColumnData::CompactStrings { .. } | ColumnData::Strings { .. }) {
+            let mut builder = CompactStringBuilder::with_capacity(total_rows, total_rows * 12);
+            for batch in batches {
+                let col = arrow_array_to_column_data(batch.column(col_idx));
+                for r in 0..col.len() {
+                    match col.cell_at(r) {
+                        CellRef::Str(s) => builder.push_str(s),
+                        CellRef::Null => builder.push_null(),
+                        _ => builder.push_str(""),
+                    }
+                }
+            }
+            result.push(builder.finish());
+        } else {
+            let mut combined = first;
+            for batch in &batches[1..] {
+                let next = arrow_array_to_column_data(batch.column(col_idx));
+                append_column_data(&mut combined, next);
+            }
+            result.push(combined);
         }
-        result.push(combined);
     }
     result
+}
+
+/// Reorders `sorted_cols` (aligned with `unique_sorted_cols`) into caller's `col_indices` order,
+/// moving vectors in `O(1)` via `Option::take()` instead of deep-cloning every `Vec<T>`!
+pub fn reorder_projected_columns(
+    sorted_cols: Vec<ColumnData>,
+    unique_sorted_cols: &[usize],
+    col_indices: &[usize],
+) -> Vec<ColumnData> {
+    let mut slots: Vec<Option<ColumnData>> = sorted_cols.into_iter().map(Some).collect();
+    // Count how many times each sorted slot is referenced (almost always 1)
+    let mut ref_counts = vec![0usize; unique_sorted_cols.len()];
+    let mut positions = Vec::with_capacity(col_indices.len());
+    for &col_id in col_indices {
+        let pos = unique_sorted_cols
+            .binary_search(&col_id)
+            .expect("projected col_id must exist in unique_sorted_cols");
+        ref_counts[pos] += 1;
+        positions.push(pos);
+    }
+
+    let mut ordered = Vec::with_capacity(col_indices.len());
+    for pos in positions {
+        if ref_counts[pos] > 1 {
+            ref_counts[pos] -= 1;
+            ordered.push(slots[pos].as_ref().unwrap().clone());
+        } else {
+            ordered.push(slots[pos].take().unwrap());
+        }
+    }
+    ordered
 }
 
 fn merge_validity(

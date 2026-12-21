@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use qpeek_core::{
     has_symbol_column_hint, has_time_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, ColumnData, ColumnRole, ColumnSchema, CsvDelimiterChoice,
-    LogicalType,
+    infer_column_timestamp_encoding_i64, ColumnData, ColumnRole, ColumnSchema,
+    CompactStringBuilder, CsvDelimiterChoice, LogicalType,
 };
 
 /// Result of sniffing delimiter and header presence from sample records.
@@ -20,15 +21,54 @@ pub struct SniffedDialect {
 /// (`GB18030/GBK`, `Big5`, `Shift_JIS`) whose trail byte happens to be `0x7C ('|')`
 /// are NEVER falsely split inside a CJK character.
 pub fn split_record_fields(record: &str, delimiter: CsvDelimiterChoice) -> Vec<String> {
+    let mut cows = Vec::new();
+    split_record_fields_cow(record, delimiter, &mut cows);
+    cows.into_iter().map(Cow::into_owned).collect()
+}
+
+/// Zero-allocation field splitter on unquoted CSV/TSV/Pipe/Semicolon/Whitespace lines!
+/// Reuses `out` capacity across millions of records during chart scans and table page parses.
+pub fn split_record_fields_cow<'a>(
+    record: &'a str,
+    delimiter: CsvDelimiterChoice,
+    out: &mut Vec<Cow<'a, str>>,
+) {
+    out.clear();
     let line = strip_line_ending(record);
     match delimiter {
-        CsvDelimiterChoice::None => vec![line.to_string()],
-        CsvDelimiterChoice::Whitespace => split_whitespace_fields(line),
-        CsvDelimiterChoice::Comma => split_char_delimited(line, ','),
-        CsvDelimiterChoice::Tab => split_char_delimited(line, '\t'),
-        CsvDelimiterChoice::Pipe => split_char_delimited(line, '|'),
-        CsvDelimiterChoice::Semicolon => split_char_delimited(line, ';'),
-        CsvDelimiterChoice::Auto => split_char_delimited(line, ','),
+        CsvDelimiterChoice::None => out.push(Cow::Borrowed(line)),
+        CsvDelimiterChoice::Whitespace => {
+            if memchr::memchr(b'"', line.as_bytes()).is_none() {
+                for tok in line.split(|c| c == ' ' || c == '\t').filter(|s| !s.is_empty()) {
+                    out.push(Cow::Borrowed(tok));
+                }
+                if out.is_empty() {
+                    out.push(Cow::Borrowed(""));
+                }
+            } else {
+                out.extend(split_whitespace_fields(line).into_iter().map(Cow::Owned));
+            }
+        }
+        CsvDelimiterChoice::Comma => split_char_delimited_cow(line, ',', out),
+        CsvDelimiterChoice::Tab => split_char_delimited_cow(line, '\t', out),
+        CsvDelimiterChoice::Pipe => split_char_delimited_cow(line, '|', out),
+        CsvDelimiterChoice::Semicolon => split_char_delimited_cow(line, ';', out),
+        CsvDelimiterChoice::Auto => split_char_delimited_cow(line, ',', out),
+    }
+}
+
+fn split_char_delimited_cow<'a>(line: &'a str, sep: char, out: &mut Vec<Cow<'a, str>>) {
+    let sep_byte = sep as u8;
+    let bytes = line.as_bytes();
+    if memchr::memchr(b'"', bytes).is_none() {
+        let mut start = 0usize;
+        for pos in memchr::memchr_iter(sep_byte, bytes) {
+            out.push(Cow::Borrowed(&line[start..pos]));
+            start = pos + 1;
+        }
+        out.push(Cow::Borrowed(&line[start..]));
+    } else {
+        out.extend(split_char_delimited(line, sep).into_iter().map(Cow::Owned));
     }
 }
 
@@ -552,9 +592,11 @@ pub fn parse_records_to_columns(
     col_indices: &[usize],
 ) -> Vec<ColumnData> {
     let row_count = records.len();
-    let mut split_rows: Vec<Vec<String>> = Vec::with_capacity(row_count);
+    let mut split_rows: Vec<Vec<Cow<'_, str>>> = Vec::with_capacity(row_count);
     for rec in records {
-        split_rows.push(split_record_fields(rec, delimiter));
+        let mut fields = Vec::with_capacity(schemas.len());
+        split_record_fields_cow(rec, delimiter, &mut fields);
+        split_rows.push(fields);
     }
 
     let mut out = Vec::with_capacity(col_indices.len());
@@ -575,7 +617,7 @@ pub fn parse_records_to_columns(
     out
 }
 
-fn parse_int64_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
+fn parse_int64_column(rows: &[Vec<Cow<'_, str>>], col_idx: usize) -> ColumnData {
     let n = rows.len();
     let mut values = Vec::with_capacity(n);
     let mut validity = Vec::with_capacity(n);
@@ -584,7 +626,7 @@ fn parse_int64_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
     let mut fallback_str = false;
 
     for row in rows {
-        let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+        let raw = row.get(col_idx).map(AsRef::as_ref).unwrap_or("");
         if is_null_sentinel(raw) {
             values.push(0);
             validity.push(false);
@@ -614,14 +656,14 @@ fn parse_int64_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
     }
 }
 
-fn parse_float64_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
+fn parse_float64_column(rows: &[Vec<Cow<'_, str>>], col_idx: usize) -> ColumnData {
     let n = rows.len();
     let mut values = Vec::with_capacity(n);
     let mut validity = Vec::with_capacity(n);
     let mut any_null = false;
 
     for row in rows {
-        let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+        let raw = row.get(col_idx).map(AsRef::as_ref).unwrap_or("");
         if is_null_sentinel(raw) {
             values.push(0.0);
             validity.push(false);
@@ -640,14 +682,14 @@ fn parse_float64_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
     }
 }
 
-fn parse_bool_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
+fn parse_bool_column(rows: &[Vec<Cow<'_, str>>], col_idx: usize) -> ColumnData {
     let n = rows.len();
     let mut values = Vec::with_capacity(n);
     let mut validity = Vec::with_capacity(n);
     let mut any_null = false;
 
     for row in rows {
-        let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+        let raw = row.get(col_idx).map(AsRef::as_ref).unwrap_or("");
         if is_null_sentinel(raw) {
             values.push(false);
             validity.push(false);
@@ -666,26 +708,18 @@ fn parse_bool_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
     }
 }
 
-fn parse_string_column(rows: &[Vec<String>], col_idx: usize) -> ColumnData {
+fn parse_string_column(rows: &[Vec<Cow<'_, str>>], col_idx: usize) -> ColumnData {
     let n = rows.len();
-    let mut values = Vec::with_capacity(n);
-    let mut validity = Vec::with_capacity(n);
-    let mut any_null = false;
+    let mut builder = CompactStringBuilder::with_capacity(n, n * 16);
 
     for row in rows {
-        let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+        let raw = row.get(col_idx).map(AsRef::as_ref).unwrap_or("");
         if raw.is_empty() {
-            values.push(String::new());
-            validity.push(false);
-            any_null = true;
+            builder.push_null();
         } else {
-            values.push(raw.to_string());
-            validity.push(true);
+            builder.push_str(raw);
         }
     }
 
-    ColumnData::Strings {
-        values,
-        validity: if any_null { Some(validity) } else { None },
-    }
+    builder.finish()
 }

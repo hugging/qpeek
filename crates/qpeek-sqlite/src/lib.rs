@@ -1,18 +1,21 @@
 pub mod ffi;
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use qpeek_core::{
-    detect_supported_file, has_symbol_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, open_shared_readonly, sniff_db_magic, ChartDataResult,
-    ChartSeriesKind, ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema, CompressionKind,
-    DataSource, DatasetAddress, DatasetMeta, DbMagicKind, FileFormat, FileStamp, KeyValueAttr,
-    LogicalType, OhlcvBar, QpeekError, QpeekResult, SliceRequest, SqliteKeyConfig,
-    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TimestampEncoding, TreeNode,
-    TreeNodeKind,
+    detect_supported_file_fast, global_cache_record, global_cache_remove, global_cache_touch,
+    has_symbol_column_hint, infer_column_timestamp_encoding_f64,
+    infer_column_timestamp_encoding_i64, is_network_path, read_decoded_stream_unlocked,
+    sniff_db_magic, ChartDataResult, ChartSeriesKind, ChartSeriesRequest, ColumnData, ColumnRole,
+    ColumnSchema, CompactStringBuilder, CompressionKind, DataSource, DatasetAddress, DatasetMeta,
+    DbMagicKind, FileFormat, FileStamp, KeyValueAttr, LogicalType, OhlcvBar, QpeekError,
+    QpeekResult, SliceRequest, SqliteKeyConfig, StreamingLineDownsampler,
+    StreamingOhlcvDownsampler, TableSlice, TimestampEncoding, TreeNode, TreeNodeKind,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
 use crate::ffi::{
@@ -24,6 +27,159 @@ const MAX_CACHED_SQLITE_ENTRIES: usize = 16;
 /// Soft byte cap (256 MiB) across cached decompressed `.sqlite.gz`/`.db.zst` buffers & metadata.
 const MAX_CACHED_SQLITE_BYTES: usize = 256 * 1024 * 1024;
 const SAMPLE_ROWS_FOR_META: usize = 32;
+const LARGE_LOCAL_SQLITE_DEFER_BYTES: u64 = 128 * 1024 * 1024;
+const SQLITE_CONN_LEASE_TTL: Duration = Duration::from_millis(250);
+const MAX_LEASED_CONNS_PER_PATH: usize = 2;
+
+struct SqliteLeasePool {
+    state: Mutex<HashMap<PathBuf, Vec<(SqliteConn, FileStamp, Instant)>>>,
+    cv: Condvar,
+    lease_gen: AtomicU64,
+}
+
+fn sqlite_lease_pool() -> &'static Arc<SqliteLeasePool> {
+    static POOL: OnceLock<Arc<SqliteLeasePool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(SqliteLeasePool {
+            state: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            lease_gen: AtomicU64::new(0),
+        });
+        let bg = pool.clone();
+        let _ = std::thread::Builder::new()
+            .name("qpeek-sqlite-lease".to_string())
+            .spawn(move || {
+                let mut guard = bg.state.lock().unwrap();
+                loop {
+                    if guard.is_empty() {
+                        // Zero idle CPU when no 250ms SQLite connection leases are active
+                        guard = bg.cv.wait(guard).unwrap();
+                    } else {
+                        let (g, _) = bg
+                            .cv
+                            .wait_timeout(guard, Duration::from_millis(100))
+                            .unwrap();
+                        guard = g;
+                        let now = Instant::now();
+                        let mut expired = Vec::new();
+                        guard.retain(|_, list| {
+                            let mut i = 0;
+                            while i < list.len() {
+                                if now.saturating_duration_since(list[i].2) >= SQLITE_CONN_LEASE_TTL
+                                {
+                                    expired.push(list.swap_remove(i).0);
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            !list.is_empty()
+                        });
+                        if !expired.is_empty() {
+                            drop(guard);
+                            drop(expired);
+                            guard = bg.state.lock().unwrap();
+                        }
+                    }
+                }
+            });
+        pool
+    })
+}
+
+fn should_use_sqlite_conn_lease(path: &Path, has_cipher_profile: bool) -> bool {
+    if is_network_path(path) {
+        return true;
+    }
+    if !has_cipher_profile {
+        return false;
+    }
+    // Never hold even a 250ms connection inside OS temp dir so `TempDir::drop` in tests
+    // never races `RemoveDirectoryW` against SQLite's non-FILE_SHARE_DELETE win32 VFS.
+    !path.starts_with(std::env::temp_dir())
+}
+
+fn evict_sqlite_conn_leases(path: Option<&Path>) {
+    let pool = sqlite_lease_pool();
+    let evicted: Vec<SqliteConn> = {
+        let mut guard = pool.state.lock().unwrap();
+        pool.lease_gen.fetch_add(1, Ordering::AcqRel);
+        match path {
+            Some(p) => guard
+                .remove(p)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(c, _, _)| c)
+                .collect(),
+            None => guard
+                .drain()
+                .flat_map(|(_, v)| v.into_iter().map(|(c, _, _)| c))
+                .collect(),
+        }
+    };
+    drop(evicted);
+}
+
+fn evict_sqlite_conn_leases_prefix(dir_prefix: &Path) {
+    let pool = sqlite_lease_pool();
+    let mut evicted = Vec::new();
+    {
+        let mut guard = pool.state.lock().unwrap();
+        pool.lease_gen.fetch_add(1, Ordering::AcqRel);
+        let keys: Vec<PathBuf> = guard
+            .keys()
+            .filter(|k| k.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(list) = guard.remove(&k) {
+                evicted.extend(list.into_iter().map(|(c, _, _)| c));
+            }
+        }
+    }
+    drop(evicted);
+}
+
+struct LeasedSqliteConn {
+    conn: Option<SqliteConn>,
+    return_to_pool: Option<(PathBuf, FileStamp, u64)>,
+}
+
+impl std::ops::Deref for LeasedSqliteConn {
+    type Target = SqliteConn;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("active SqliteConn")
+    }
+}
+
+impl Drop for LeasedSqliteConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let Some((path, stamp, gen)) = self.return_to_pool.take() else {
+            drop(conn);
+            return;
+        };
+        let pool = sqlite_lease_pool();
+        let mut guard = pool.state.lock().unwrap();
+        if pool.lease_gen.load(Ordering::Acquire) != gen {
+            drop(guard);
+            drop(conn);
+            return;
+        }
+        let was_empty = guard.is_empty();
+        let entry = guard.entry(path).or_default();
+        if entry.len() < MAX_LEASED_CONNS_PER_PATH {
+            entry.push((conn, stamp, Instant::now()));
+            if was_empty {
+                pool.cv.notify_one();
+            }
+        } else {
+            drop(guard);
+            drop(conn);
+        }
+    }
+}
 
 /// Returns a concise runtime banner badge for `--check-runtime` and About dialog.
 pub fn sqlite_runtime_badge() -> String {
@@ -52,15 +208,52 @@ impl SqliteObjectKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SqliteObjectInfo {
     name: String,
     kind: SqliteObjectKind,
     sql: String,
-    row_count: usize,
+    row_count: AtomicUsize,
+    row_count_exact: AtomicBool,
     columns: Vec<ColumnSchema>,
-    contiguous_rowid: bool,
+    has_rowid: bool,
+    min_rowid: Option<i64>,
+    max_rowid: Option<i64>,
+    contiguous_rowid: AtomicBool,
     error: Option<String>,
+}
+
+impl SqliteObjectInfo {
+    #[inline]
+    fn current_row_count(&self) -> usize {
+        self.row_count.load(Ordering::Relaxed)
+    }
+
+    fn ensure_exact_row_count(
+        &self,
+        db: &CachedSqliteDb,
+        path: &Path,
+        profile: Option<&ResolvedCipherProfile>,
+    ) -> usize {
+        if self.row_count_exact.load(Ordering::Acquire) {
+            return self.row_count.load(Ordering::Relaxed);
+        }
+        if let Ok(conn) = db.open_conn(path, profile) {
+            let qname = quote_ident(&self.name);
+            if let Ok(Some(n)) = conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {qname};")) {
+                let exact = n.max(0) as usize;
+                let is_contig = matches!(
+                    (self.min_rowid, self.max_rowid),
+                    (Some(1), Some(mx)) if mx >= 0 && mx as usize == exact
+                );
+                self.row_count.store(exact, Ordering::Relaxed);
+                self.contiguous_rowid.store(is_contig, Ordering::Relaxed);
+                self.row_count_exact.store(true, Ordering::Release);
+                return exact;
+            }
+        }
+        self.row_count.load(Ordering::Relaxed)
+    }
 }
 
 struct CachedSqliteDb {
@@ -85,10 +278,58 @@ impl CachedSqliteDb {
         &self,
         path: &Path,
         profile: Option<&ResolvedCipherProfile>,
-    ) -> QpeekResult<SqliteConn> {
+    ) -> QpeekResult<LeasedSqliteConn> {
         match &self.decompressed_bytes {
-            Some(bytes) => SqliteConn::open_memory_readonly(bytes.as_slice(), path, profile),
-            None => SqliteConn::open_readonly(path, profile),
+            Some(bytes) => {
+                let conn = SqliteConn::open_memory_readonly(bytes.as_slice(), path, profile)?;
+                Ok(LeasedSqliteConn {
+                    conn: Some(conn),
+                    return_to_pool: None,
+                })
+            }
+            None => {
+                let use_lease = should_use_sqlite_conn_lease(path, profile.is_some());
+                let pool_gen = if use_lease {
+                    let pool = sqlite_lease_pool();
+                    let mut stale = Vec::new();
+                    let (reused, gen) = {
+                        let mut guard = pool.state.lock().unwrap();
+                        let gen = pool.lease_gen.load(Ordering::Acquire);
+                        let mut found = None;
+                        if let Some(list) = guard.get_mut(path) {
+                            while let Some((c, st, ts)) = list.pop() {
+                                if st == self.stamp
+                                    && ts.elapsed() < SQLITE_CONN_LEASE_TTL
+                                {
+                                    found = Some(c);
+                                    break;
+                                } else {
+                                    stale.push(c);
+                                }
+                            }
+                            if list.is_empty() {
+                                guard.remove(path);
+                            }
+                        }
+                        (found, gen)
+                    };
+                    drop(stale);
+                    if let Some(conn) = reused {
+                        return Ok(LeasedSqliteConn {
+                            conn: Some(conn),
+                            return_to_pool: Some((path.to_path_buf(), self.stamp, gen)),
+                        });
+                    }
+                    Some(gen)
+                } else {
+                    None
+                };
+                let conn = SqliteConn::open_readonly(path, profile)?;
+                Ok(LeasedSqliteConn {
+                    conn: Some(conn),
+                    return_to_pool: pool_gen.map(|gen| (path.to_path_buf(), self.stamp, gen)),
+                })
+            }
         }
     }
 }
@@ -135,10 +376,15 @@ impl SqliteEngine {
             let guard = self.cache.lock().unwrap();
             if let Some(cached) = guard.get(path) {
                 if cached.stamp == current_stamp {
+                    let mut lru = self.lru.lock().unwrap();
+                    lru.retain(|p| p != path);
+                    lru.push(path.to_path_buf());
+                    global_cache_touch(FileFormat::Sqlite, path);
                     return Ok(cached.clone());
                 }
             }
         }
+        evict_sqlite_conn_leases(Some(path));
 
         let built = Arc::new(inspect_database_unlocked(
             path,
@@ -164,8 +410,11 @@ impl SqliteEngine {
             let evict = lru.remove(0);
             if let Some(old) = cache.remove(&evict) {
                 total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes());
+                global_cache_remove(FileFormat::Sqlite, Some(&evict));
+                evict_sqlite_conn_leases(Some(&evict));
             }
         }
+        global_cache_record(FileFormat::Sqlite, &key, incoming);
         lru.push(key.clone());
         cache.insert(key, value);
     }
@@ -181,34 +430,27 @@ fn unescape_path_seg(seg: &str) -> String {
 
 fn decompress_outer_if_needed(
     path: &Path,
-    stamp: FileStamp,
+    _stamp: FileStamp,
 ) -> QpeekResult<(CompressionKind, Option<Arc<Vec<u8>>>)> {
-    let comp = detect_supported_file(path)
+    let comp = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
 
     match comp {
         CompressionKind::None => Ok((CompressionKind::None, None)),
-        CompressionKind::Gzip | CompressionKind::Zstd => {
-            let mut file = open_shared_readonly(path)?;
-            let mut raw = Vec::with_capacity(stamp.size_bytes as usize);
-            file.read_to_end(&mut raw)
-                .map_err(|e| QpeekError::io(path, e))?;
-            drop(file);
-
-            let out = match comp {
-                CompressionKind::Gzip => {
-                    let mut dec = flate2::read::GzDecoder::new(raw.as_slice());
-                    let mut buf = Vec::new();
-                    dec.read_to_end(&mut buf).map_err(|e| {
-                        QpeekError::engine("SQLite", format!("gzip decode error: {e}"))
-                    })?;
-                    buf
-                }
-                CompressionKind::Zstd => zstd::stream::decode_all(raw.as_slice())
-                    .map_err(|e| QpeekError::engine("SQLite", format!("zstd decode error: {e}")))?,
-                CompressionKind::None => unreachable!(),
-            };
+        CompressionKind::Gzip => {
+            let (_st, out) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    Ok(flate2::bufread::MultiGzDecoder::new(reader))
+                })?;
+            Ok((comp, Some(Arc::new(out))))
+        }
+        CompressionKind::Zstd => {
+            let (_st, out) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    zstd::stream::read::Decoder::with_buffer(reader)
+                        .map_err(|e| QpeekError::engine("SQLite", format!("zstd decode error: {e}")))
+                })?;
             Ok((comp, Some(Arc::new(out))))
         }
     }
@@ -232,6 +474,7 @@ fn inspect_database_unlocked(
     stamp: FileStamp,
     profile: Option<&ResolvedCipherProfile>,
 ) -> QpeekResult<CachedSqliteDb> {
+    let inspect_gen = sqlite_lease_pool().lease_gen.load(Ordering::Acquire);
     let (compression, decompressed_bytes) = decompress_outer_if_needed(path, stamp)?;
 
     let magic = match &decompressed_bytes {
@@ -286,13 +529,23 @@ fn inspect_database_unlocked(
         }
     }
 
+    let defer_heavy_counts = decompressed_bytes.is_none()
+        && (is_network_path(path) || stamp.size_bytes > LARGE_LOCAL_SQLITE_DEFER_BYTES);
+
     let mut objects = Vec::with_capacity(raw_entries.len());
     for (name, kind, sql) in raw_entries {
-        let info = inspect_single_object(&conn, &name, kind, sql);
+        let info = inspect_single_object(&conn, &name, kind, sql, defer_heavy_counts);
         objects.push(info);
     }
 
-    drop(conn); // Zero-Hold Handle!
+    if should_use_sqlite_conn_lease(path, profile.is_some()) && decompressed_bytes.is_none() {
+        drop(LeasedSqliteConn {
+            conn: Some(conn),
+            return_to_pool: Some((path.to_path_buf(), stamp, inspect_gen)),
+        });
+    } else {
+        drop(conn); // Zero-Hold Handle!
+    }
 
     let cipher_label = match profile {
         Some(p) => p.display_label.to_string(),
@@ -341,6 +594,7 @@ fn inspect_single_object(
     name: &str,
     kind: SqliteObjectKind,
     sql: String,
+    defer_heavy_counts: bool,
 ) -> SqliteObjectInfo {
     let qname = quote_ident(name);
 
@@ -370,48 +624,40 @@ fn inspect_single_object(
                 name: name.to_string(),
                 kind,
                 sql,
-                row_count: 0,
+                row_count: AtomicUsize::new(0),
+                row_count_exact: AtomicBool::new(true),
                 columns: Vec::new(),
-                contiguous_rowid: false,
+                has_rowid: false,
+                min_rowid: None,
+                max_rowid: None,
+                contiguous_rowid: AtomicBool::new(false),
                 error: Some(e.to_string()),
             };
         }
     }
 
-    // 2. Count rows cleanly
-    let row_count = match conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {qname};")) {
-        Ok(Some(n)) if n >= 0 => n as usize,
-        Ok(_) => 0,
-        Err(e) => {
-            return SqliteObjectInfo {
-                name: name.to_string(),
-                kind,
-                sql,
-                row_count: 0,
-                columns: Vec::new(),
-                contiguous_rowid: false,
-                error: Some(e.to_string()),
-            };
+    // 2. Probe B-tree `rowid` bounds in true O(log N) via scalar subqueries (2 leaf pages!)
+    //    to detect `WITHOUT ROWID`, `contiguous_rowid`, and avoid multi-GB full-table scans over SMB.
+    //    Skip `_rowid_` fast path if a user column explicitly shadows `_rowid_`.
+    let shadows_rowid = raw_cols
+        .iter()
+        .any(|(col_name, _, _, _)| col_name.eq_ignore_ascii_case("_rowid_"));
+    let mut has_rowid = false;
+    let mut min_max_rowid: Option<(i64, i64)> = None;
+    if kind == SqliteObjectKind::Table && !shadows_rowid {
+        if let Ok(mut st) = conn.prepare(&format!(
+            "SELECT (SELECT MIN(_rowid_) FROM {qname}), (SELECT MAX(_rowid_) FROM {qname});"
+        )) {
+            has_rowid = true;
+            if let Ok(true) = st.step() {
+                if let (SqliteVal::Int64(mn), SqliteVal::Int64(mx)) = (st.value(0), st.value(1)) {
+                    min_max_rowid = Some((mn, mx));
+                }
+            }
         }
-    };
+    }
 
-    // 3. Check if table supports O(log N) contiguous rowid range seek (`1..=row_count`)
-    let contiguous_rowid = if kind == SqliteObjectKind::Table && row_count > 0 {
-        match conn.prepare(&format!("SELECT MIN(rowid), MAX(rowid) FROM {qname};")) {
-            Ok(mut st) => match st.step() {
-                Ok(true) => matches!(
-                    (st.value(0), st.value(1)),
-                    (SqliteVal::Int64(1), SqliteVal::Int64(mx)) if mx as usize == row_count
-                ),
-                _ => false,
-            },
-            Err(_) => false,
-        }
-    } else {
-        false
-    };
-
-    // 4. Sample first 32 rows for dynamic type refinement (SQLite dynamic typing!) & timestamp inference
+    // 3. Sample first 32 rows for dynamic type refinement & timestamp inference
     let col_count = raw_cols.len();
     let mut seen_int = vec![0usize; col_count];
     let mut seen_float = vec![0usize; col_count];
@@ -419,35 +665,91 @@ fn inspect_single_object(
     let mut seen_blob = vec![0usize; col_count];
     let mut sample_i64: Vec<Vec<i64>> = vec![Vec::new(); col_count];
     let mut sample_f64: Vec<Vec<f64>> = vec![Vec::new(); col_count];
+    let mut sampled_rows = 0usize;
 
-    if row_count > 0 && col_count > 0 {
-        if let Ok(mut stmt) = conn.prepare(&format!(
+    if col_count > 0 {
+        match conn.prepare(&format!(
             "SELECT * FROM {qname} LIMIT {SAMPLE_ROWS_FOR_META};"
         )) {
-            while let Ok(true) = stmt.step() {
-                let n = stmt.column_count().min(col_count);
-                for ci in 0..n {
-                    match stmt.column_type(ci) {
-                        SQLITE_INTEGER => {
-                            seen_int[ci] += 1;
-                            if let SqliteVal::Int64(v) = stmt.value(ci) {
-                                sample_i64[ci].push(v);
+            Ok(mut stmt) => {
+                while let Ok(true) = stmt.step() {
+                    sampled_rows += 1;
+                    let n = stmt.column_count().min(col_count);
+                    for ci in 0..n {
+                        match stmt.column_type(ci) {
+                            SQLITE_INTEGER => {
+                                seen_int[ci] += 1;
+                                if let SqliteVal::Int64(v) = stmt.value(ci) {
+                                    sample_i64[ci].push(v);
+                                }
                             }
-                        }
-                        SQLITE_FLOAT => {
-                            seen_float[ci] += 1;
-                            if let SqliteVal::Float64(v) = stmt.value(ci) {
-                                sample_f64[ci].push(v);
+                            SQLITE_FLOAT => {
+                                seen_float[ci] += 1;
+                                if let SqliteVal::Float64(v) = stmt.value(ci) {
+                                    sample_f64[ci].push(v);
+                                }
                             }
+                            SQLITE_TEXT => seen_text[ci] += 1,
+                            SQLITE_BLOB => seen_blob[ci] += 1,
+                            SQLITE_NULL | _ => {}
                         }
-                        SQLITE_TEXT => seen_text[ci] += 1,
-                        SQLITE_BLOB => seen_blob[ci] += 1,
-                        SQLITE_NULL | _ => {}
                     }
                 }
             }
+            Err(e) => {
+                return SqliteObjectInfo {
+                    name: name.to_string(),
+                    kind,
+                    sql,
+                    row_count: AtomicUsize::new(0),
+                    row_count_exact: AtomicBool::new(true),
+                    columns: Vec::new(),
+                    has_rowid: false,
+                    min_rowid: None,
+                    max_rowid: None,
+                    contiguous_rowid: AtomicBool::new(false),
+                    error: Some(e.to_string()),
+                };
+            }
         }
     }
+
+    // 4. Resolve row count (instant if <= 31 rows; deferred on SMB / >128 MiB DBs to avoid full B-tree scan)
+    let (row_count_val, row_count_exact, contiguous_rowid_val) =
+        if sampled_rows < SAMPLE_ROWS_FOR_META && col_count > 0 {
+            let contig = matches!(min_max_rowid, Some((1, mx)) if mx >= 0 && mx as usize == sampled_rows);
+            (sampled_rows, true, contig)
+        } else if defer_heavy_counts {
+            match (kind, min_max_rowid) {
+                (SqliteObjectKind::Table, Some((mn, mx))) if mx >= mn && mn > 0 => {
+                    // Defer exact COUNT(*) & keep contiguous_rowid=false until exact count is verified.
+                    ((mx - mn + 1) as usize, false, false)
+                }
+                _ => (sampled_rows, false, false),
+            }
+        } else {
+            let exact = match conn.query_scalar_i64(&format!("SELECT COUNT(*) FROM {qname};")) {
+                Ok(Some(n)) if n >= 0 => n as usize,
+                Ok(_) => 0,
+                Err(e) => {
+                    return SqliteObjectInfo {
+                        name: name.to_string(),
+                        kind,
+                        sql,
+                        row_count: AtomicUsize::new(0),
+                        row_count_exact: AtomicBool::new(true),
+                        columns: Vec::new(),
+                        has_rowid,
+                        min_rowid: min_max_rowid.map(|(mn, _)| mn),
+                        max_rowid: min_max_rowid.map(|(_, mx)| mx),
+                        contiguous_rowid: AtomicBool::new(false),
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let contig = matches!(min_max_rowid, Some((1, mx)) if mx >= 0 && mx as usize == exact);
+            (exact, true, contig)
+        };
 
     let mut has_frozen_ts = false;
     let mut columns = Vec::with_capacity(col_count);
@@ -532,9 +834,13 @@ fn inspect_single_object(
         name: name.to_string(),
         kind,
         sql,
-        row_count,
+        row_count: AtomicUsize::new(row_count_val),
+        row_count_exact: AtomicBool::new(row_count_exact),
         columns,
-        contiguous_rowid,
+        has_rowid,
+        min_rowid: min_max_rowid.map(|(mn, _)| mn),
+        max_rowid: min_max_rowid.map(|(_, mx)| mx),
+        contiguous_rowid: AtomicBool::new(contiguous_rowid_val),
         error: None,
     }
 }
@@ -761,48 +1067,45 @@ fn convert_vals_to_column_data(logical: &LogicalType, vals: Vec<SqliteVal>) -> C
 }
 
 fn vals_to_strings_col(vals: Vec<SqliteVal>) -> ColumnData {
-    let mut out = Vec::with_capacity(vals.len());
-    let mut validity = Vec::with_capacity(vals.len());
-    let mut any_null = false;
+    let mut builder = CompactStringBuilder::with_capacity(vals.len(), vals.len() * 16);
+    let mut scratch = String::new();
     for v in vals {
         match v {
             SqliteVal::Null => {
-                out.push(String::new());
-                validity.push(false);
-                any_null = true;
+                builder.push_null();
             }
             SqliteVal::Int64(i) => {
-                out.push(i.to_string());
-                validity.push(true);
+                scratch.clear();
+                use std::fmt::Write;
+                let _ = write!(&mut scratch, "{i}");
+                builder.push_str(&scratch);
             }
             SqliteVal::Float64(f) => {
-                out.push(f.to_string());
-                validity.push(true);
+                scratch.clear();
+                use std::fmt::Write;
+                let _ = write!(&mut scratch, "{f}");
+                builder.push_str(&scratch);
             }
             SqliteVal::Text(s) => {
-                out.push(s);
-                validity.push(true);
+                builder.push_str(&s);
             }
             SqliteVal::Blob(b) => {
                 let preview_len = b.len().min(24);
-                let mut hex = String::with_capacity(preview_len * 2 + 12);
-                hex.push_str("0x");
+                scratch.clear();
+                scratch.push_str("0x");
                 for byte in &b[..preview_len] {
                     use std::fmt::Write;
-                    let _ = write!(&mut hex, "{byte:02x}");
+                    let _ = write!(&mut scratch, "{byte:02x}");
                 }
                 if b.len() > preview_len {
-                    hex.push_str(&format!("… ({}B)", b.len()));
+                    use std::fmt::Write;
+                    let _ = write!(&mut scratch, "… ({}B)", b.len());
                 }
-                out.push(hex);
-                validity.push(true);
+                builder.push_str(&scratch);
             }
         }
     }
-    ColumnData::Strings {
-        values: out,
-        validity: any_null.then_some(validity),
-    }
+    builder.finish()
 }
 
 impl DataSource for SqliteEngine {
@@ -818,11 +1121,14 @@ impl DataSource for SqliteEngine {
         match key {
             None => {
                 self.keys.lock().unwrap().remove(path);
+                evict_sqlite_conn_leases(Some(path));
                 self.cache.lock().unwrap().remove(path);
                 self.lru.lock().unwrap().retain(|p| p != path);
+                global_cache_remove(FileFormat::Sqlite, Some(path));
                 Ok(())
             }
             Some(cfg) => {
+                evict_sqlite_conn_leases(Some(path));
                 let stamp = FileStamp::capture(path)?;
                 let (_comp, decompressed) = decompress_outer_if_needed(path, stamp)?;
                 let resolved = SqliteConn::probe_and_unlock(
@@ -834,9 +1140,12 @@ impl DataSource for SqliteEngine {
                     .lock()
                     .unwrap()
                     .insert(path.to_path_buf(), resolved);
+                // Evict again after updating keys so any in-flight checkout using the old key cannot re-enter the pool.
+                evict_sqlite_conn_leases(Some(path));
                 // Force fresh metadata inspect on next call
                 self.cache.lock().unwrap().remove(path);
                 self.lru.lock().unwrap().retain(|p| p != path);
+                global_cache_remove(FileFormat::Sqlite, Some(path));
                 Ok(())
             }
         }
@@ -866,9 +1175,15 @@ impl DataSource for SqliteEngine {
             }
 
             let cols = obj.columns.len();
+            let nrows = obj.current_row_count();
+            let prefix = if obj.row_count_exact.load(Ordering::Relaxed) {
+                ""
+            } else {
+                "~"
+            };
             let badge = match obj.kind {
-                SqliteObjectKind::Table => format!("[{}×{cols}]", obj.row_count),
-                SqliteObjectKind::View => format!("VIEW [{}×{cols}]", obj.row_count),
+                SqliteObjectKind::Table => format!("[{prefix}{nrows}×{cols}]"),
+                SqliteObjectKind::View => format!("VIEW [{prefix}{nrows}×{cols}]"),
             };
             let dtype_summary = match obj.kind {
                 SqliteObjectKind::Table => "SQLite Table",
@@ -880,7 +1195,7 @@ impl DataSource for SqliteEngine {
                 name: obj.name.clone(),
                 kind: TreeNodeKind::Dataset {
                     address: DatasetAddress::new(path, FileFormat::Sqlite, internal_path),
-                    shape: vec![obj.row_count, cols],
+                    shape: vec![nrows, cols],
                     dtype_summary: dtype_summary.to_string(),
                 },
                 expandable: false,
@@ -988,12 +1303,15 @@ impl DataSource for SqliteEngine {
             SqliteObjectKind::View => "SQLite View",
         };
 
+        let profile = self.current_profile(&address.file_path);
+        let exact_rows = obj.ensure_exact_row_count(&db, &address.file_path, profile.as_ref());
+
         Ok(DatasetMeta {
             address: address.clone(),
             file_stamp: db.stamp,
-            row_count: obj.row_count,
+            row_count: exact_rows,
             col_count: obj.columns.len(),
-            raw_shape: vec![obj.row_count, obj.columns.len()],
+            raw_shape: vec![exact_rows, obj.columns.len()],
             columns: obj.columns.clone(),
             attributes: base_attrs,
             storage_summary: Some(format!(
@@ -1036,7 +1354,10 @@ impl DataSource for SqliteEngine {
                         validity: None,
                     },
                     2 => ColumnData::Int64 {
-                        values: slice.iter().map(|o| o.row_count as i64).collect(),
+                        values: slice
+                            .iter()
+                            .map(|o| o.current_row_count() as i64)
+                            .collect(),
                         validity: None,
                     },
                     3 => ColumnData::Int64 {
@@ -1065,7 +1386,8 @@ impl DataSource for SqliteEngine {
         }
 
         let obj = find_object(&db, &req.address.internal_path)?;
-        let total_rows = obj.row_count;
+        let profile = self.current_profile(&req.address.file_path);
+        let total_rows = obj.ensure_exact_row_count(&db, &req.address.file_path, profile.as_ref());
         let col_indices: Vec<usize> = match &req.col_indices {
             Some(cols) => cols.clone(),
             None => (0..obj.columns.len()).collect(),
@@ -1101,12 +1423,16 @@ impl DataSource for SqliteEngine {
             .collect();
         let qtable = quote_ident(&obj.name);
 
-        let profile = self.current_profile(&req.address.file_path);
         let conn = db.open_conn(&req.address.file_path, profile.as_ref())?;
 
-        let sql = if obj.contiguous_rowid {
+        let sql = if obj.contiguous_rowid.load(Ordering::Relaxed) {
             format!(
-                "SELECT {} FROM {qtable} WHERE rowid > ?1 ORDER BY rowid LIMIT ?2;",
+                "SELECT {} FROM {qtable} WHERE _rowid_ > ?1 ORDER BY _rowid_ LIMIT ?2;",
+                select_cols.join(", ")
+            )
+        } else if obj.has_rowid {
+            format!(
+                "SELECT {} FROM {qtable} ORDER BY _rowid_ LIMIT ?2 OFFSET ?1;",
                 select_cols.join(", ")
             )
         } else {
@@ -1171,7 +1497,8 @@ impl DataSource for SqliteEngine {
         }
 
         let obj = find_object(&db, &req.address.internal_path)?;
-        let total_rows = obj.row_count;
+        let profile = self.current_profile(&req.address.file_path);
+        let total_rows = obj.ensure_exact_row_count(&db, &req.address.file_path, profile.as_ref());
         if total_rows == 0 || req.row_start >= total_rows {
             return match &req.kind {
                 ChartSeriesKind::Line { .. } => Ok(ChartDataResult::Lines {
@@ -1192,7 +1519,6 @@ impl DataSource for SqliteEngine {
         let end = req.row_end.unwrap_or(total_rows).min(total_rows);
         let row_limit = end.saturating_sub(req.row_start);
         let qtable = quote_ident(&obj.name);
-        let profile = self.current_profile(&req.address.file_path);
         let conn = db.open_conn(&req.address.file_path, profile.as_ref())?;
 
         match &req.kind {
@@ -1223,9 +1549,14 @@ impl DataSource for SqliteEngine {
                     })
                     .collect::<QpeekResult<_>>()?;
 
-                let sql = if obj.contiguous_rowid {
+                let sql = if obj.contiguous_rowid.load(Ordering::Relaxed) {
                     format!(
-                        "SELECT {} FROM {qtable} WHERE rowid > ?1 ORDER BY rowid LIMIT ?2;",
+                        "SELECT {} FROM {qtable} WHERE _rowid_ > ?1 ORDER BY _rowid_ LIMIT ?2;",
+                        select_cols.join(", ")
+                    )
+                } else if obj.has_rowid {
+                    format!(
+                        "SELECT {} FROM {qtable} ORDER BY _rowid_ LIMIT ?2 OFFSET ?1;",
                         select_cols.join(", ")
                     )
                 } else {
@@ -1319,9 +1650,14 @@ impl DataSource for SqliteEngine {
                     })
                     .collect::<QpeekResult<_>>()?;
 
-                let sql = if obj.contiguous_rowid {
+                let sql = if obj.contiguous_rowid.load(Ordering::Relaxed) {
                     format!(
-                        "SELECT {} FROM {qtable} WHERE rowid > ?1 ORDER BY rowid LIMIT ?2;",
+                        "SELECT {} FROM {qtable} WHERE _rowid_ > ?1 ORDER BY _rowid_ LIMIT ?2;",
+                        select_cols.join(", ")
+                    )
+                } else if obj.has_rowid {
+                    format!(
+                        "SELECT {} FROM {qtable} ORDER BY _rowid_ LIMIT ?2 OFFSET ?1;",
                         select_cols.join(", ")
                     )
                 } else {
@@ -1367,17 +1703,36 @@ impl DataSource for SqliteEngine {
     }
 
     fn invalidate_cache(&self, path: Option<&Path>) {
+        evict_sqlite_conn_leases(path);
         let mut cache = self.cache.lock().unwrap();
         let mut lru = self.lru.lock().unwrap();
         match path {
             Some(p) => {
                 cache.remove(p);
                 lru.retain(|k| k != p);
+                global_cache_remove(FileFormat::Sqlite, Some(p));
             }
             None => {
                 cache.clear();
                 lru.clear();
+                global_cache_remove(FileFormat::Sqlite, None);
             }
+        }
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        evict_sqlite_conn_leases_prefix(dir_prefix);
+        let mut cache = self.cache.lock().unwrap();
+        let mut lru = self.lru.lock().unwrap();
+        let victims: Vec<PathBuf> = cache
+            .keys()
+            .filter(|p| p.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            cache.remove(&v);
+            lru.retain(|k| k != &v);
+            global_cache_remove(FileFormat::Sqlite, Some(&v));
         }
     }
 }

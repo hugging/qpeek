@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use qpeek_core::{
-    detect_supported_file, open_shared_readonly, ChartDataResult, ChartSeriesKind,
-    ChartSeriesRequest, CompressionKind, DataSource, DatasetAddress, DatasetMeta, FileFormat,
-    FileStamp, KeyValueAttr, OhlcvBar, QpeekError, QpeekResult, SliceRequest,
-    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    detect_supported_file_fast, evict_file_leases, global_cache_record, global_cache_remove,
+    global_cache_touch, open_leased_readonly, open_shared_readonly, read_decoded_stream_unlocked,
+    ChartDataResult, ChartSeriesKind, ChartSeriesRequest, CompressionKind, DataSource,
+    DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, OhlcvBar, QpeekError,
+    QpeekResult, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice,
+    TreeNode, TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
 use crate::decode::{
@@ -103,12 +105,10 @@ impl CachedDsb {
                 Ok(f(slice))
             }
             DsbBacking::UncompressedFile { path, data_offset } => {
-                let mut file = open_shared_readonly(path)?;
-                file.seek(SeekFrom::Start(data_offset + start_byte as u64))
-                    .map_err(|e| QpeekError::io(path, e))?;
+                let file = open_leased_readonly(path)?;
                 let mut buf = vec![0u8; byte_len];
-                file.read_exact(&mut buf)
-                    .map_err(|e| QpeekError::io(path, e))?;
+                file.read_exact_at(data_offset + start_byte as u64, &mut buf)
+                    .map_err(|source| QpeekError::io(path, source))?;
                 drop(file);
                 Ok(f(&buf))
             }
@@ -139,13 +139,22 @@ impl DsbEngine {
 
     fn load_or_open(&self, path: &Path) -> QpeekResult<Arc<CachedDsb>> {
         let current_stamp = FileStamp::capture(path)?;
+        let mut stale = false;
         {
             let guard = self.cache.lock().unwrap();
             if let Some(existing) = guard.get(path) {
                 if existing.stamp == current_stamp {
+                    let mut lru = self.lru.lock().unwrap();
+                    lru.retain(|p| p != path);
+                    lru.push(path.to_path_buf());
+                    global_cache_touch(FileFormat::Dsb, path);
                     return Ok(existing.clone());
                 }
+                stale = true;
             }
+        }
+        if stale {
+            evict_file_leases(Some(path));
         }
 
         let loaded = Arc::new(open_dsb_unlocked(path, current_stamp)?);
@@ -157,6 +166,7 @@ impl DsbEngine {
         let mut cache = self.cache.lock().unwrap();
         let mut lru = self.lru.lock().unwrap();
         lru.retain(|p| p != &path);
+        global_cache_record(FileFormat::Dsb, &path, entry.approx_cached_ram() + 1024);
         cache.insert(path.clone(), entry);
         lru.push(path);
 
@@ -167,6 +177,7 @@ impl DsbEngine {
         {
             let evict = lru.remove(0);
             cache.remove(&evict);
+            global_cache_remove(FileFormat::Dsb, Some(&evict));
         }
     }
 }
@@ -174,28 +185,25 @@ impl DsbEngine {
 /// Opens `.dsb` via `open_shared_readonly`, parses `BlockHeaderV2`, stream-decompresses Zstd (if compressed)
 /// or sets up zero-RAM seek metadata (if uncompressed), and immediately drops the OS `File` handle.
 fn open_dsb_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<CachedDsb> {
-    let outer_compression = detect_supported_file(path)
+    let outer_compression = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
 
-    // Outer `.dsb.gz` / `.dsb.zst` wrapper support
+    // Outer `.dsb.gz` / `.dsb.zst` wrapper support (single-buffer streaming decompression)
     if outer_compression != CompressionKind::None {
-        let mut file = open_shared_readonly(path)?;
-        let mut raw_outer = Vec::with_capacity(stamp.size_bytes as usize);
-        file.read_to_end(&mut raw_outer)
-            .map_err(|e| QpeekError::io(path, e))?;
-        drop(file);
-
-        let inner_file_bytes = match outer_compression {
+        let (_st, inner_file_bytes) = match outer_compression {
             CompressionKind::Gzip => {
-                let mut dec = flate2::read::GzDecoder::new(raw_outer.as_slice());
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)
-                    .map_err(|e| QpeekError::engine("dsb", format!("outer gzip decode error: {e}")))?;
-                out
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    Ok(flate2::bufread::MultiGzDecoder::new(reader))
+                })?
             }
-            CompressionKind::Zstd => zstd::stream::decode_all(raw_outer.as_slice())
-                .map_err(|e| QpeekError::engine("dsb", format!("outer zstd decode error: {e}")))?,
+            CompressionKind::Zstd => {
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    zstd::stream::read::Decoder::with_buffer(reader).map_err(|e| {
+                        QpeekError::engine("dsb", format!("outer zstd decode error: {e}"))
+                    })
+                })?
+            }
             CompressionKind::None => unreachable!(),
         };
         return parse_dsb_from_memory_file(stamp, outer_compression, &inner_file_bytes);
@@ -676,11 +684,28 @@ impl DataSource for DsbEngine {
             Some(target) => {
                 cache.remove(target);
                 lru.retain(|p| p != target);
+                global_cache_remove(FileFormat::Dsb, Some(target));
             }
             None => {
                 cache.clear();
                 lru.clear();
+                global_cache_remove(FileFormat::Dsb, None);
             }
+        }
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        let mut cache = self.cache.lock().unwrap();
+        let mut lru = self.lru.lock().unwrap();
+        let victims: Vec<PathBuf> = cache
+            .keys()
+            .filter(|p| p.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            cache.remove(&v);
+            lru.retain(|p| p != &v);
+            global_cache_remove(FileFormat::Dsb, Some(&v));
         }
     }
 }

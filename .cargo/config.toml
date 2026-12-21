@@ -4,4 +4,4 @@ rustflags = ["-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
 [env]
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
-CFLAGS = "/Gw /Gy"
+CFLAGS = "/O2 /Ob2 /DNDEBUG /Gw /Gy"

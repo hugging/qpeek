@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -285,17 +286,50 @@ fn format_x_value(
     format_opts: FormatOptions,
 ) -> String {
     if let Some(schema) = x_schema {
-        if schema.inferred_timestamp.is_some()
-            || matches!(
-                schema.logical_type,
-                LogicalType::TimestampNs { .. } | LogicalType::Date32
-            )
-        {
+        if schema.effective_timestamp_encoding().is_some() {
             let formatted = format_cell(CellRef::Int64(x.round() as i64), schema, format_opts);
             return formatted.text;
         }
+        return format_axis_number(x);
     }
     format!("#{}", x.round() as i64)
+}
+
+fn is_x_monotonic_non_decreasing(pts: &[ChartPoint]) -> bool {
+    pts.windows(2)
+        .all(|w| w[0].x.is_finite() && w[1].x.is_finite() && w[1].x >= w[0].x)
+}
+
+fn find_nearest_point(
+    pts: &[ChartPoint],
+    target_x: f64,
+    is_monotonic: bool,
+) -> Option<&ChartPoint> {
+    if pts.is_empty() || !target_x.is_finite() {
+        return None;
+    }
+    if is_monotonic {
+        let pos = pts.partition_point(|p| p.x < target_x);
+        match (pos.checked_sub(1).and_then(|i| pts.get(i)), pts.get(pos)) {
+            (Some(left), Some(right)) => {
+                if (target_x - left.x).abs() <= (right.x - target_x).abs() {
+                    Some(left)
+                } else {
+                    Some(right)
+                }
+            }
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        }
+    } else {
+        pts.iter().min_by(|a, b| {
+            (a.x - target_x)
+                .abs()
+                .partial_cmp(&(b.x - target_x).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    }
 }
 
 fn format_candle_time(
@@ -317,7 +351,7 @@ fn format_candle_time(
 /// Interactive financial chart view (`[Chart]` tab) supporting multi-series Line & OHLCV K-line.
 pub struct ChartView {
     address: DatasetAddress,
-    meta: Option<DatasetMeta>,
+    meta: Option<Arc<DatasetMeta>>,
     mode: ChartMode,
     x_col: Option<usize>,
     selected_y_cols: Vec<usize>,
@@ -331,7 +365,9 @@ pub struct ChartView {
     row_end_input: Entity<InputState>,
     format_opts: FormatOptions,
     candle_scheme: CandleColorScheme,
-    data: Option<ChartDataResult>,
+    data: Option<Arc<ChartDataResult>>,
+    cached_line_bounds: Option<ValueBounds>,
+    series_x_monotonic: Arc<[bool]>,
     loading: bool,
     error: Option<String>,
     dirty: bool,
@@ -390,6 +426,8 @@ impl ChartView {
             format_opts,
             candle_scheme,
             data: None,
+            cached_line_bounds: None,
+            series_x_monotonic: Arc::from([]),
             loading: false,
             error: None,
             dirty: true,
@@ -404,6 +442,8 @@ impl ChartView {
         self.address = address;
         self.meta = None;
         self.data = None;
+        self.cached_line_bounds = None;
+        self.series_x_monotonic = Arc::from([]);
         self.error = None;
         self.loading = false;
         self.dirty = true;
@@ -412,6 +452,31 @@ impl ChartView {
         self.row_start = 0;
         self.row_end = None;
         cx.notify();
+    }
+
+    /// Updates the 3D slice selector on the same dataset while preserving user-selected Y columns,
+    /// X column, chart mode, and row range (Bug 17).
+    pub fn set_slice_3d_address(&mut self, address: DatasetAddress, cx: &mut Context<Self>) {
+        self.address = address;
+        self.data = None;
+        self.cached_line_bounds = None;
+        self.series_x_monotonic = Arc::from([]);
+        self.error = None;
+        self.loading = false;
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub fn update_total_rows(&mut self, total_rows: usize, cx: &mut Context<Self>) {
+        if let Some(prev) = &self.meta {
+            let mut next = (**prev).clone();
+            next.row_count = total_rows;
+            if let Some(first_dim) = next.raw_shape.first_mut() {
+                *first_dim = total_rows;
+            }
+            self.meta = Some(Arc::new(next));
+            cx.notify();
+        }
     }
 
     pub fn set_format_opts(&mut self, opts: FormatOptions, cx: &mut Context<Self>) {
@@ -432,24 +497,65 @@ impl ChartView {
         is_visible: bool,
         cx: &mut Context<Self>,
     ) {
-        self.address = meta.address.clone();
-        let ohlcv = auto_detect_ohlcv(&meta.columns);
-        let (x_col, y_cols) = default_line_selection(&meta.columns);
+        let same_dataset = self.meta.as_ref().is_some_and(|prev| {
+            prev.address.file_path == meta.address.file_path
+                && prev.address.internal_path == meta.address.internal_path
+        });
+        let ncols = meta.columns.len();
 
-        // Preserve user mode if columns still valid, otherwise pick sensible default
-        if ohlcv.auto_matched && self.meta.is_none() {
-            // Keep Line as default per BLUEPRINT (user can click Candlestick with 1 click and OHLCV is already auto-mapped)
-            self.mode = ChartMode::Line;
+        self.address = meta.address.clone();
+        let auto_ohlcv = auto_detect_ohlcv(&meta.columns);
+        let (def_x_col, def_y_cols) = default_line_selection(&meta.columns);
+
+        if same_dataset {
+            // Preserve user's selected columns, mode, and row range across hot reload or 3D slice step!
+            if self.x_col.is_some_and(|c| c >= ncols) {
+                self.x_col = def_x_col;
+            }
+            self.selected_y_cols.retain(|&c| c < ncols);
+            if self.selected_y_cols.is_empty() {
+                self.selected_y_cols = def_y_cols;
+            }
+            let ohlcv_still_valid = self.ohlcv.open_col.is_some_and(|c| c < ncols)
+                && self.ohlcv.high_col.is_some_and(|c| c < ncols)
+                && self.ohlcv.low_col.is_some_and(|c| c < ncols)
+                && self.ohlcv.close_col.is_some_and(|c| c < ncols);
+            if !ohlcv_still_valid {
+                self.ohlcv = auto_ohlcv;
+            } else {
+                if self.ohlcv.time_col.is_some_and(|c| c >= ncols) {
+                    self.ohlcv.time_col = auto_ohlcv.time_col;
+                }
+                if self.ohlcv.volume_col.is_some_and(|c| c >= ncols) {
+                    self.ohlcv.volume_col = auto_ohlcv.volume_col;
+                }
+            }
+            if meta.row_count > 0 {
+                self.row_start = self.row_start.min(meta.row_count - 1);
+                if let Some(end) = self.row_end {
+                    self.row_end = Some(end.min(meta.row_count).max(self.row_start + 1));
+                }
+            } else {
+                self.row_start = 0;
+                self.row_end = None;
+            }
+        } else {
+            if auto_ohlcv.auto_matched && self.meta.is_none() {
+                self.mode = ChartMode::Line;
+            }
+            self.x_col = def_x_col;
+            self.selected_y_cols = def_y_cols;
+            self.ohlcv = auto_ohlcv;
+            self.row_start = 0;
+            self.row_end = None;
         }
-        self.x_col = x_col;
-        self.selected_y_cols = y_cols;
-        self.ohlcv = ohlcv;
-        self.row_start = 0;
-        self.row_end = None;
+
         self.data = None;
+        self.cached_line_bounds = None;
+        self.series_x_monotonic = Arc::from([]);
         self.error = None;
         self.dirty = true;
-        self.meta = Some(meta);
+        self.meta = Some(Arc::new(meta));
 
         if is_visible {
             self.dispatch_chart_request(cx);
@@ -466,6 +572,8 @@ impl ChartView {
 
     pub fn prepare_hot_reload(&mut self, cx: &mut Context<Self>) {
         self.data = None;
+        self.cached_line_bounds = None;
+        self.series_x_monotonic = Arc::from([]);
         self.error = None;
         self.loading = false;
         self.dirty = true;
@@ -480,7 +588,18 @@ impl ChartView {
         self.loading = false;
         match result {
             Ok(data) => {
-                self.data = Some(data);
+                if let ChartDataResult::Lines { series, .. } = &data {
+                    self.cached_line_bounds = compute_line_bounds(series);
+                    let mono: Vec<bool> = series
+                        .iter()
+                        .map(|(_, pts)| is_x_monotonic_non_decreasing(pts))
+                        .collect();
+                    self.series_x_monotonic = Arc::from(mono);
+                } else {
+                    self.cached_line_bounds = None;
+                    self.series_x_monotonic = Arc::from([]);
+                }
+                self.data = Some(Arc::new(data));
                 self.error = None;
                 self.dirty = false;
             }
@@ -698,7 +817,7 @@ impl ChartView {
             .collect();
 
         // Row 1: Mode switcher + Row range slicer + Downsample badge
-        let downsample_badge = match &self.data {
+        let downsample_badge = match self.data.as_deref() {
             Some(ChartDataResult::Lines {
                 total_rows_scanned,
                 downsampled,
@@ -1253,9 +1372,9 @@ impl ChartView {
         let plot_right =
             (f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 18.0).max(plot_left + 1.0);
 
-        let hud_text: String = match (&self.data, self.hover_pos) {
+        let hud_text: String = match (self.data.as_deref(), self.hover_pos) {
             (Some(ChartDataResult::Lines { series, .. }), Some(pos)) if !series.is_empty() => {
-                if let Some(vb) = compute_line_bounds(series) {
+                if let Some(vb) = self.cached_line_bounds.or_else(|| compute_line_bounds(series)) {
                     let frac = ((f32::from(pos.x) - plot_left) / (plot_right - plot_left))
                         .clamp(0.0, 1.0);
                     let target_x = vb.x_min + (frac as f64) * (vb.x_max - vb.x_min);
@@ -1266,16 +1385,9 @@ impl ChartView {
 
                     let mut parts = Vec::new();
                     let mut header_shown = false;
-                    for (name, pts) in series {
-                        if let Some(best) = pts
-                            .iter()
-                            .min_by(|a, b| {
-                                (a.x - target_x)
-                                    .abs()
-                                    .partial_cmp(&(b.x - target_x).abs())
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                        {
+                    for (s_idx, (name, pts)) in series.iter().enumerate() {
+                        let is_mono = self.series_x_monotonic.get(s_idx).copied().unwrap_or(false);
+                        if let Some(best) = find_nearest_point(pts, target_x, is_mono) {
                             if !header_shown {
                                 let x_lbl = format_x_value(best.x, x_schema, self.format_opts);
                                 parts.push(format!("Row #{} · {x_lbl}", best.source_row));
@@ -1353,6 +1465,8 @@ impl ChartView {
         let mono_font = theme.mono_font_family.clone();
 
         let data = self.data.clone();
+        let cached_vb = self.cached_line_bounds;
+        let mono_flags = self.series_x_monotonic.clone();
         let hover_pos = self.hover_pos;
         let format_opts = self.format_opts;
         let candle_scheme = self.candle_scheme;
@@ -1440,13 +1554,13 @@ impl ChartView {
                             let _ = shaped.paint(pos, px(14.0), align, align_w, window, cx);
                         };
 
-                        let Some(chart_data) = data.as_ref() else {
+                        let Some(chart_data) = data.as_deref() else {
                             return;
                         };
 
                         match chart_data {
                             ChartDataResult::Lines { series, .. } => {
-                                let Some(vb) = compute_line_bounds(series) else {
+                                let Some(vb) = cached_vb.or_else(|| compute_line_bounds(series)) else {
                                     return;
                                 };
 
@@ -1576,12 +1690,11 @@ impl ChartView {
                                         let target_x =
                                             vb.x_min + (frac as f64) * (vb.x_max - vb.x_min);
                                         for (s_idx, (_name, pts)) in series.iter().enumerate() {
-                                            if let Some(best) = pts.iter().min_by(|a, b| {
-                                                (a.x - target_x)
-                                                    .abs()
-                                                    .partial_cmp(&(b.x - target_x).abs())
-                                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                            }) {
+                                            let is_mono =
+                                                mono_flags.get(s_idx).copied().unwrap_or(false);
+                                            if let Some(best) =
+                                                find_nearest_point(pts, target_x, is_mono)
+                                            {
                                                 let dx = map_x(best.x);
                                                 let dy = map_y(best.y);
                                                 let col =

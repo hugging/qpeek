@@ -8,12 +8,15 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 use qpeek_core::{
     CandleColorScheme, ChartDataResult, CsvDialectInfo, CsvDialectOverride, DatasetAddress,
-    DatasetMeta, FormatOptions, Slice3DSpec, SliceRequest, TableSlice,
+    DatasetMeta, FileStamp, FormatOptions, Slice3DSpec, SliceRequest, TableSlice,
 };
 
 use crate::chart_view::{ChartRequestCallback, ChartView};
-use crate::schema_view::render_schema_meta_view;
-use crate::table_view::{PageRequestCallback, QuantTableDelegate, TableHeatmapConfig};
+use crate::schema_view::{render_schema_meta_view, SchemaColumnsDelegate};
+use crate::table_view::{
+    PageRequestCallback, QuantTableDelegate, TableHeatmapConfig, TsvExportPlan,
+    ViewportChangedCallback,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceViewTab {
@@ -33,7 +36,8 @@ impl WorkspaceViewTab {
 }
 
 /// Callback invoked when the user changes a 3D dataset's slice axis or index.
-pub type OnSlice3DChangedCallback = Rc<dyn Fn(DatasetAddress)>;
+/// Returns the newly allocated metadata request ID so stale out-of-order responses are rejected.
+pub type OnSlice3DChangedCallback = Rc<dyn Fn(DatasetAddress) -> u64>;
 
 /// One open dataset tab rendered inside the workspace `TabBar`.
 pub struct DatasetTabPanel {
@@ -43,11 +47,13 @@ pub struct DatasetTabPanel {
     format_opts: FormatOptions,
     heatmap: TableHeatmapConfig,
     meta: Option<DatasetMeta>,
+    expected_meta_req_id: Option<u64>,
     error: Option<String>,
     loading_meta: bool,
     externally_modified: bool,
     slice_dropdown_open: bool,
     table_state: Entity<TableState<QuantTableDelegate>>,
+    schema_table_state: Entity<TableState<SchemaColumnsDelegate>>,
     chart_view: Entity<ChartView>,
     focus_handle: FocusHandle,
     on_slice_3d_changed: OnSlice3DChangedCallback,
@@ -62,18 +68,30 @@ impl DatasetTabPanel {
         candle_scheme: CandleColorScheme,
         heatmap: TableHeatmapConfig,
         on_request_page: PageRequestCallback,
+        on_viewport_changed: ViewportChangedCallback,
         on_request_chart: ChartRequestCallback,
         on_slice_3d_changed: OnSlice3DChangedCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let delegate =
-            QuantTableDelegate::new(address.clone(), format_opts, heatmap, on_request_page);
+            QuantTableDelegate::new(address.clone(), format_opts, heatmap, on_request_page)
+                .with_viewport_callback(on_viewport_changed);
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .cell_selectable(true)
                 .row_selectable(true)
                 .col_selectable(true)
+                .col_resizable(true)
+                .col_movable(false)
+                .sortable(false)
+                .loop_selection(false)
+        });
+        let schema_table_state = cx.new(|cx| {
+            TableState::new(SchemaColumnsDelegate::new(), window, cx)
+                .cell_selectable(true)
+                .row_selectable(true)
+                .col_selectable(false)
                 .col_resizable(true)
                 .col_movable(false)
                 .sortable(false)
@@ -97,15 +115,64 @@ impl DatasetTabPanel {
             format_opts,
             heatmap,
             meta: None,
+            expected_meta_req_id: None,
             error: None,
             loading_meta: true,
             externally_modified: false,
             slice_dropdown_open: false,
             table_state,
+            schema_table_state,
             chart_view,
             focus_handle: cx.focus_handle(),
             on_slice_3d_changed,
         }
+    }
+
+    pub fn set_expected_meta_req_id(&mut self, req_id: u64) {
+        self.expected_meta_req_id = Some(req_id);
+    }
+
+    pub fn accepts_meta_req_id(&self, req_id: u64) -> bool {
+        self.expected_meta_req_id.map_or(true, |expected| expected == req_id)
+    }
+
+    pub fn mark_initial_page_in_flight(&mut self, cx: &mut Context<Self>) {
+        self.table_state.update(cx, |table, _cx| {
+            table.delegate_mut().mark_page_in_flight(0);
+        });
+    }
+
+    pub fn clear_slice_in_flight(&mut self, row_offset: usize, cx: &mut Context<Self>) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().clear_in_flight(row_offset);
+            cx.notify();
+        });
+    }
+
+    pub fn update_total_rows(
+        &mut self,
+        total_rows: usize,
+        stamp: FileStamp,
+        storage_summary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(meta) = &mut self.meta {
+            meta.row_count = total_rows;
+            meta.file_stamp = stamp;
+            if let Some(first_dim) = meta.raw_shape.first_mut() {
+                *first_dim = total_rows;
+            }
+            if let Some(summary) = storage_summary {
+                meta.storage_summary = Some(summary);
+            }
+        }
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().update_total_rows(total_rows);
+            table.refresh(cx);
+        });
+        self.chart_view
+            .update(cx, |chart, cx| chart.update_total_rows(total_rows, cx));
+        cx.notify();
     }
 
     pub fn address(&self) -> &DatasetAddress {
@@ -173,6 +240,7 @@ impl DatasetTabPanel {
         self.address = address.clone();
         self.is_preview = is_preview;
         self.meta = None;
+        self.expected_meta_req_id = None;
         self.error = None;
         self.loading_meta = true;
         self.externally_modified = false;
@@ -242,6 +310,10 @@ impl DatasetTabPanel {
             table.delegate_mut().apply_meta(&meta);
             table.refresh(cx);
         });
+        self.schema_table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_columns(&meta.columns);
+            table.refresh(cx);
+        });
         let chart_visible = self.active_view == WorkspaceViewTab::Chart;
         let meta_for_chart = meta.clone();
         self.chart_view.update(cx, |chart, cx| {
@@ -281,12 +353,15 @@ impl DatasetTabPanel {
         self.loading_meta = true;
         let next_addr = self.address.clone();
         self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().set_address(next_addr.clone());
+            let delegate = table.delegate_mut();
+            delegate.set_address(next_addr.clone());
+            delegate.mark_page_in_flight(0);
             table.refresh(cx);
         });
         self.chart_view
-            .update(cx, |chart, cx| chart.set_address(next_addr.clone(), cx));
-        (self.on_slice_3d_changed)(next_addr);
+            .update(cx, |chart, cx| chart.set_slice_3d_address(next_addr.clone(), cx));
+        let meta_req_id = (self.on_slice_3d_changed)(next_addr);
+        self.expected_meta_req_id = Some(meta_req_id);
         cx.notify();
     }
 
@@ -551,10 +626,10 @@ impl DatasetTabPanel {
         cx.notify();
     }
 
-    pub fn export_selection_tsv(&self, cx: &App) -> Option<(String, String)> {
+    pub fn plan_selection_tsv(&self, cx: &App) -> Option<TsvExportPlan> {
         let table = self.table_state.read(cx);
         let sel = table.selection();
-        table.delegate().export_selection_tsv(sel)
+        table.delegate().plan_selection_tsv(sel)
     }
 
     pub fn navigate_rows(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -656,7 +731,13 @@ impl Render for DatasetTabPanel {
 
             WorkspaceViewTab::SchemaMeta => {
                 if let Some(meta) = &self.meta {
-                    render_schema_meta_view(meta, self.format_opts.timezone, cx).into_any_element()
+                    render_schema_meta_view(
+                        meta,
+                        self.format_opts.timezone,
+                        &self.schema_table_state,
+                        cx,
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .size_full()

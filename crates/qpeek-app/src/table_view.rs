@@ -7,13 +7,18 @@ use gpui_kit::component::theme::{ActiveTheme as _, ThemeMode};
 use gpui_kit::*;
 use qpeek_core::{
     format_cell, CandleColorScheme, CellRef, ColumnRole, ColumnSchema, DatasetAddress, DatasetMeta,
-    FormatOptions, LogicalType, SliceRequest, TableSlice,
+    FormatOptions, LogicalType, SliceRequest, TableSlice, ValueBadge,
 };
 
 use crate::config::{TableHeatmapMode, DEFAULT_HEATMAP_INTENSITY};
 
 /// Number of rows fetched per background lazy page request.
 pub const PAGE_SIZE: usize = 512;
+/// Tables wider than 32 columns project only frozen + visible horizontal columns (+ margin) per slice!
+pub const WIDE_COL_PROJECTION_THRESHOLD: usize = 32;
+const HORIZ_BUCKET_COLS: usize = 16;
+const HORIZ_MARGIN_BEFORE: usize = 6;
+const HORIZ_MARGIN_AFTER: usize = 12;
 /// Minimum and maximum page cache cap per open tab (narrow tables keep up to 32 pages;
 /// wide 300+ column tables automatically scale down to 4 pages = 2,048 rows to cut RAM by 75%+).
 const MIN_CACHED_PAGES: usize = 4;
@@ -30,6 +35,27 @@ pub fn adaptive_max_cached_pages(col_count: usize) -> usize {
 
 /// Callback invoked by `QuantTableDelegate` when the virtual viewport scrolls over unloaded pages.
 pub type PageRequestCallback = Rc<dyn Fn(SliceRequest)>;
+/// Callback notifying the background worker of the active on-screen row range for LIFO queue pruning.
+pub type ViewportChangedCallback = Rc<dyn Fn(&DatasetAddress, usize, usize)>;
+
+/// Strategy for `Ctrl+C` / `Copy TSV` (synchronous when 100% cached, background worker when multi-page/uncached).
+pub enum TsvExportPlan {
+    Immediate {
+        tsv: String,
+        status: String,
+    },
+    AsyncWorker {
+        address: DatasetAddress,
+        row_start: usize,
+        row_end: usize,
+        col_indices: Vec<usize>,
+        schemas: Vec<ColumnSchema>,
+        include_headers: bool,
+        format_opts: FormatOptions,
+        rows: usize,
+        cols: usize,
+    },
+}
 
 /// Display column definition mapping visible column positions (with left-fixed columns first)
 /// back to original `DatasetMeta.columns` indices.
@@ -69,11 +95,106 @@ impl SelectionRect {
     }
 }
 
-/// LRU cache of `TableSlice` pages keyed by `page_idx = row_offset / PAGE_SIZE`.
+#[derive(Clone)]
+struct CachedCellFmt {
+    text: SharedString,
+    badge: Option<ValueBadge>,
+    is_numeric_or_time: bool,
+    finite_val: Option<f64>,
+}
+
+struct CachedPage {
+    slice: TableSlice,
+    fmt_opts: FormatOptions,
+    /// Lazily populated per-column (`pos` in `slice.col_indices`) formatted cell strings (`O(1)` `SharedString` reuse at 120FPS).
+    formatted_cols: Vec<Option<Vec<CachedCellFmt>>>,
+}
+
+impl CachedPage {
+    fn new(mut slice: TableSlice, fmt_opts: FormatOptions) -> Self {
+        slice.compact_in_place();
+        let ncols = slice.columns.len();
+        Self {
+            slice,
+            fmt_opts,
+            formatted_cols: vec![None; ncols],
+        }
+    }
+
+    fn invalidate_formatting(&mut self, next_opts: FormatOptions) {
+        if self.fmt_opts != next_opts {
+            self.fmt_opts = next_opts;
+            for slot in &mut self.formatted_cols {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn find_col_pos(&self, source_col_idx: usize) -> Option<usize> {
+        if self.slice.col_indices.get(source_col_idx) == Some(&source_col_idx) {
+            Some(source_col_idx)
+        } else {
+            self.slice.col_indices.iter().position(|&c| c == source_col_idx)
+        }
+    }
+
+    fn merge_columns(&mut self, mut incoming: TableSlice, fmt_opts: FormatOptions) {
+        incoming.compact_in_place();
+        self.invalidate_formatting(fmt_opts);
+        self.slice.total_rows = incoming.total_rows;
+        for (src_col, col_data) in incoming.col_indices.into_iter().zip(incoming.columns) {
+            if let Some(existing_pos) = self.find_col_pos(src_col) {
+                self.slice.columns[existing_pos] = col_data;
+                if let Some(slot) = self.formatted_cols.get_mut(existing_pos) {
+                    *slot = None;
+                }
+            } else {
+                self.slice.col_indices.push(src_col);
+                self.slice.columns.push(col_data);
+                self.formatted_cols.push(None);
+            }
+        }
+    }
+
+    fn get_or_format_cell(
+        &mut self,
+        local_row: usize,
+        spec: &DisplayColumnSpec,
+        fmt_opts: FormatOptions,
+    ) -> Option<&CachedCellFmt> {
+        if local_row >= self.slice.row_count {
+            return None;
+        }
+        self.invalidate_formatting(fmt_opts);
+        let col_pos = self.find_col_pos(spec.source_col_idx)?;
+        if self.formatted_cols.get(col_pos)?.is_none() {
+            let col_data = self.slice.columns.get(col_pos)?;
+            let limit = self.slice.row_count.min(col_data.len());
+            let mut built = Vec::with_capacity(limit);
+            for r in 0..limit {
+                let cell_ref = col_data.cell_at(r);
+                let finite_val = cell_to_finite_f64(cell_ref);
+                let fmt = format_cell(cell_ref, &spec.schema, fmt_opts);
+                built.push(CachedCellFmt {
+                    text: SharedString::from(fmt.text),
+                    badge: fmt.badge,
+                    is_numeric_or_time: fmt.is_numeric_or_time,
+                    finite_val,
+                });
+            }
+            self.formatted_cols[col_pos] = Some(built);
+        }
+        self.formatted_cols[col_pos].as_ref()?.get(local_row)
+    }
+}
+
+/// LRU cache of `CachedPage`s keyed by `page_idx = row_offset / PAGE_SIZE`.
 struct PageCache {
-    pages: HashMap<usize, TableSlice>,
+    pages: HashMap<usize, CachedPage>,
     lru_order: VecDeque<usize>,
     in_flight: HashSet<usize>,
+    horiz_in_flight: HashSet<(usize, usize)>,
     max_pages: usize,
 }
 
@@ -83,6 +204,7 @@ impl Default for PageCache {
             pages: HashMap::new(),
             lru_order: VecDeque::new(),
             in_flight: HashSet::new(),
+            horiz_in_flight: HashSet::new(),
             max_pages: MAX_CACHED_PAGES,
         }
     }
@@ -93,6 +215,13 @@ impl PageCache {
         self.pages.clear();
         self.lru_order.clear();
         self.in_flight.clear();
+        self.horiz_in_flight.clear();
+    }
+
+    fn invalidate_formatting(&mut self, opts: FormatOptions) {
+        for page in self.pages.values_mut() {
+            page.invalidate_formatting(opts);
+        }
     }
 
     fn set_max_pages(&mut self, max_pages: usize) {
@@ -106,12 +235,24 @@ impl PageCache {
         }
     }
 
-    fn insert(&mut self, slice: TableSlice) {
+    fn insert(&mut self, slice: TableSlice, fmt_opts: FormatOptions) {
         let page_idx = slice.row_offset / PAGE_SIZE;
         self.in_flight.remove(&page_idx);
-        if self.pages.contains_key(&page_idx) {
+        self.horiz_in_flight.retain(|&(p, _)| p != page_idx);
+
+        if let Some(existing) = self.pages.get_mut(&page_idx) {
             self.lru_order.retain(|&p| p != page_idx);
-        } else {
+            self.lru_order.push_back(page_idx);
+            if existing.slice.row_offset == slice.row_offset
+                && existing.slice.row_count == slice.row_count
+                && existing.slice.file_stamp == slice.file_stamp
+            {
+                existing.merge_columns(slice, fmt_opts);
+                return;
+            }
+        }
+
+        if !self.pages.contains_key(&page_idx) {
             while self.pages.len() >= self.max_pages {
                 if let Some(evict) = self.lru_order.pop_front() {
                     self.pages.remove(&evict);
@@ -119,25 +260,33 @@ impl PageCache {
                     break;
                 }
             }
+        } else {
+            self.lru_order.retain(|&p| p != page_idx);
         }
         self.lru_order.push_back(page_idx);
-        self.pages.insert(page_idx, slice);
+        self.pages.insert(page_idx, CachedPage::new(slice, fmt_opts));
     }
 
     fn get_cell(&self, row_ix: usize, source_col_idx: usize) -> Option<CellRef<'_>> {
         let page_idx = row_ix / PAGE_SIZE;
         let page = self.pages.get(&page_idx)?;
-        let local_row = row_ix.checked_sub(page.row_offset)?;
-        if local_row >= page.row_count {
+        let local_row = row_ix.checked_sub(page.slice.row_offset)?;
+        if local_row >= page.slice.row_count {
             return None;
         }
-        // Fast path: full-column page where col_indices == 0..n
-        let col_pos = if page.col_indices.get(source_col_idx) == Some(&source_col_idx) {
-            source_col_idx
-        } else {
-            page.col_indices.iter().position(|&c| c == source_col_idx)?
-        };
-        Some(page.columns.get(col_pos)?.cell_at(local_row))
+        let col_pos = page.find_col_pos(source_col_idx)?;
+        Some(page.slice.columns.get(col_pos)?.cell_at(local_row))
+    }
+
+    fn has_page_loaded(&self, page_idx: usize) -> bool {
+        self.pages.contains_key(&page_idx)
+    }
+
+    fn has_col_in_page(&self, page_idx: usize, source_col_idx: usize) -> bool {
+        self.pages
+            .get(&page_idx)
+            .and_then(|p| p.find_col_pos(source_col_idx))
+            .is_some()
     }
 
     fn needs_page(&self, page_idx: usize) -> bool {
@@ -221,40 +370,101 @@ fn cell_to_finite_f64(cell: CellRef<'_>) -> Option<f64> {
 }
 
 pub fn compute_column_heat_scale(values: &[f64]) -> ColumnHeatScale {
-    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if finite.len() < 2 {
-        return ColumnHeatScale::Disabled;
+    let mut finite: Vec<f64> = Vec::with_capacity(values.len());
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in values {
+        if v.is_finite() {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            finite.push(v);
+        }
     }
-    finite.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = finite.len();
-    let min_v = finite[0];
-    let max_v = finite[n - 1];
-    if (max_v - min_v).abs() <= f64::EPSILON {
+    if n < 2 || (max_v - min_v).abs() <= f64::EPSILON {
         return ColumnHeatScale::Disabled;
     }
 
+    // Linear O(N) quickselect (`select_nth_unstable_by`) instead of O(N log N) full sorts!
     if min_v < 0.0 && max_v > 0.0 {
-        let mut abs_vals: Vec<f64> = finite.iter().map(|v| v.abs()).collect();
-        abs_vals.sort_unstable_by(|a, b| a.total_cmp(b));
+        for v in &mut finite {
+            *v = v.abs();
+        }
+        let max_abs_all = min_v.abs().max(max_v.abs());
+        let second_max_abs = if n >= 4 {
+            let (_, &mut v, _) = finite.select_nth_unstable_by(n - 2, |a, b| a.total_cmp(b));
+            v
+        } else {
+            0.0
+        };
         let idx_hi = ((n * 98) / 100).min(n - 1);
-        let mut max_abs = abs_vals[idx_hi];
-        if n >= 4 && abs_vals[n - 2] > 0.0 && max_abs > abs_vals[n - 2] * 3.0 {
-            max_abs = abs_vals[n - 2];
+        let hi_bound = if n >= 4 && idx_hi < n - 2 {
+            let (_, &mut v, _) =
+                finite[..n - 2].select_nth_unstable_by(idx_hi, |a, b| a.total_cmp(b));
+            v
+        } else if n >= 4 && idx_hi == n - 2 {
+            second_max_abs
+        } else {
+            let (_, &mut v, _) = finite.select_nth_unstable_by(idx_hi, |a, b| a.total_cmp(b));
+            v
+        };
+        let mut max_abs = hi_bound;
+        if n >= 4 && second_max_abs > 0.0 && max_abs > second_max_abs * 3.0 {
+            max_abs = second_max_abs;
         }
         if max_abs <= f64::EPSILON {
-            max_abs = abs_vals[n - 1];
+            max_abs = max_abs_all;
         }
         return ColumnHeatScale::Diverging {
             max_abs: max_abs.max(1e-12),
         };
     }
 
-    let idx_lo = (n * 2) / 100;
-    let idx_hi = ((n * 98) / 100).min(n - 1);
-    let mut lo = finite[idx_lo];
-    let mut hi = finite[idx_hi];
-    if n >= 4 && finite[n - 2] > lo && finite[n - 2] > 0.0 && hi > finite[n - 2] * 3.0 {
-        hi = finite[n - 2];
+    let (mut lo, p50, mut hi, second_max) = if n <= 4 {
+        finite.sort_unstable_by(|a, b| a.total_cmp(b));
+        let lo = finite[0];
+        let p50 = finite[n / 2];
+        let hi = finite[n - 1];
+        let second_max = if n >= 2 { finite[n - 2] } else { hi };
+        (lo, p50, hi, second_max)
+    } else {
+        let (_, &mut second_max, _) =
+            finite.select_nth_unstable_by(n - 2, |a, b| a.total_cmp(b));
+        let idx_hi = ((n * 98) / 100).min(n - 1);
+        let hi = if idx_hi < n - 2 {
+            let (_, &mut v, _) =
+                finite[..n - 2].select_nth_unstable_by(idx_hi, |a, b| a.total_cmp(b));
+            v
+        } else if idx_hi == n - 2 {
+            second_max
+        } else {
+            max_v
+        };
+
+        let mid_idx = n / 2;
+        let p50 = if mid_idx < idx_hi {
+            let (_, &mut v, _) =
+                finite[..idx_hi].select_nth_unstable_by(mid_idx, |a, b| a.total_cmp(b));
+            v
+        } else {
+            hi
+        };
+
+        let idx_lo = (n * 2) / 100;
+        let lo = if idx_lo == 0 {
+            min_v
+        } else if idx_lo < mid_idx {
+            let (_, &mut v, _) =
+                finite[..mid_idx].select_nth_unstable_by(idx_lo, |a, b| a.total_cmp(b));
+            v
+        } else {
+            p50
+        };
+        (lo, p50, hi, second_max)
+    };
+
+    if n >= 4 && second_max > lo && second_max > 0.0 && hi > second_max * 3.0 {
+        hi = second_max;
     }
     if (hi - lo).abs() <= f64::EPSILON {
         lo = min_v;
@@ -263,7 +473,6 @@ pub fn compute_column_heat_scale(values: &[f64]) -> ColumnHeatScale {
     if (hi - lo).abs() <= f64::EPSILON {
         ColumnHeatScale::Disabled
     } else {
-        let p50 = finite[n / 2];
         let mid = if p50 > lo && p50 < hi {
             p50
         } else {
@@ -318,7 +527,12 @@ pub struct QuantTableDelegate {
     format_opts: FormatOptions,
     heatmap: TableHeatmapConfig,
     on_request_page: PageRequestCallback,
+    on_viewport_changed: Option<ViewportChangedCallback>,
     auto_sized_from_content: bool,
+    preserving_reload: bool,
+    scrolling_up: bool,
+    /// Horizontal visible display column window `[start..end]` for wide-table (`> 32` cols) column projection.
+    active_horiz_cols: Range<usize>,
     pub last_visible_rows: Range<usize>,
     /// Multi-cell rectangular range anchor/selection (Shift+Click)
     pub range_anchor: Option<(usize, usize)>,
@@ -341,11 +555,40 @@ impl QuantTableDelegate {
             format_opts,
             heatmap,
             on_request_page,
+            on_viewport_changed: None,
             auto_sized_from_content: false,
+            preserving_reload: false,
+            scrolling_up: false,
+            active_horiz_cols: 0..24,
             last_visible_rows: 0..0,
             range_anchor: None,
             range_rect: None,
         }
+    }
+
+    pub fn with_viewport_callback(mut self, cb: ViewportChangedCallback) -> Self {
+        self.on_viewport_changed = Some(cb);
+        self
+    }
+
+    pub fn mark_page_in_flight(&mut self, page_idx: usize) {
+        self.cache.mark_in_flight(page_idx);
+    }
+
+    pub fn clear_in_flight(&mut self, row_offset: usize) {
+        let page_idx = row_offset / PAGE_SIZE;
+        self.cache.in_flight.remove(&page_idx);
+        self.cache.horiz_in_flight.retain(|&(p, _)| p != page_idx);
+    }
+
+    pub fn update_total_rows(&mut self, total_rows: usize) {
+        if total_rows > self.total_rows && self.total_rows > 0 {
+            // Evict any previously-partial tail page so scrolling past the old estimate fetches all 512 rows.
+            let old_tail_page = (self.total_rows - 1) / PAGE_SIZE;
+            self.cache.pages.remove(&old_tail_page);
+            self.cache.in_flight.remove(&old_tail_page);
+        }
+        self.total_rows = total_rows;
     }
 
     pub fn set_address(&mut self, address: DatasetAddress) {
@@ -355,20 +598,62 @@ impl QuantTableDelegate {
         self.heat_scales.clear();
         self.cache.clear();
         self.auto_sized_from_content = false;
+        self.preserving_reload = false;
+        self.scrolling_up = false;
+        self.active_horiz_cols = 0..24;
         self.range_anchor = None;
         self.range_rect = None;
     }
 
+    /// Computes projected `source_col_idx` list for wide tables (`> 32` cols), or `None` for narrow tables.
+    pub fn projected_source_cols(&self) -> Option<Vec<usize>> {
+        if self.columns.len() <= WIDE_COL_PROJECTION_THRESHOLD {
+            return None;
+        }
+        let start = self.active_horiz_cols.start.saturating_sub(HORIZ_MARGIN_BEFORE);
+        let end = (self.active_horiz_cols.end + HORIZ_MARGIN_AFTER).min(self.columns.len());
+        let mut out = Vec::with_capacity((end.saturating_sub(start)) + 6);
+        for (disp_ix, spec) in self.columns.iter().enumerate() {
+            if spec.is_frozen || (disp_ix >= start && disp_ix < end) {
+                out.push(spec.source_col_idx);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        if out.len() >= self.columns.len() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     pub fn apply_meta(&mut self, meta: &DatasetMeta) {
+        let is_hot_reload = self.preserving_reload;
+        self.preserving_reload = false;
+        let saved_vis = self.last_visible_rows.clone();
+        let saved_horiz = self.active_horiz_cols.clone();
+        let saved_anchor = self.range_anchor;
+        let saved_rect = self.range_rect;
+
         self.address = meta.address.clone();
         self.total_rows = meta.row_count;
+        // Note: preserve `in_flight` on cold `OpenDatasetFast` where page 0 was pre-marked in-flight!
+        let keep_page0_inflight = !is_hot_reload && self.cache.in_flight.contains(&0);
         self.cache.clear();
+        if keep_page0_inflight {
+            self.cache.mark_in_flight(0);
+        }
         self.heat_scales.clear();
         self.cache
             .set_max_pages(adaptive_max_cached_pages(meta.columns.len()));
         self.auto_sized_from_content = false;
-        self.range_anchor = None;
-        self.range_rect = None;
+
+        if !is_hot_reload {
+            self.active_horiz_cols = 0..24.min(meta.columns.len().max(1));
+            self.last_visible_rows = 0..0;
+            self.range_anchor = None;
+            self.range_rect = None;
+        }
 
         // `gpui-component` Table requires left-fixed columns to appear first.
         // Order: Pandas Index/MultiIndex (by level) -> other frozen columns -> regular columns.
@@ -415,9 +700,28 @@ impl QuantTableDelegate {
         self.columns = ordered;
         self.heat_scales = vec![ColumnHeatScale::Disabled; self.columns.len()];
 
-        // Prefetch page 0 immediately
-        if self.total_rows > 0 {
-            self.ensure_pages_for_range(0..PAGE_SIZE.min(self.total_rows));
+        if is_hot_reload && self.total_rows > 0 && !self.columns.is_empty() {
+            let max_r = self.total_rows - 1;
+            let max_c = self.columns.len() - 1;
+            self.active_horiz_cols =
+                saved_horiz.start.min(max_c)..saved_horiz.end.min(self.columns.len()).max(1);
+            self.range_anchor = saved_anchor.map(|(r, c)| (r.min(max_r), c.min(max_c)));
+            self.range_rect = saved_rect.map(|rect| SelectionRect {
+                row_start: rect.row_start.min(max_r),
+                row_end: rect.row_end.min(max_r),
+                col_start: rect.col_start.min(max_c),
+                col_end: rect.col_end.min(max_c),
+            });
+            let reload_range = if !saved_vis.is_empty() && saved_vis.start < self.total_rows {
+                saved_vis.start..saved_vis.end.min(self.total_rows)
+            } else {
+                0..PAGE_SIZE.min(self.total_rows)
+            };
+            self.last_visible_rows = reload_range.clone();
+            self.ensure_pages_for_range_inner(reload_range, true);
+        } else if self.total_rows > 0 {
+            // Cold open: fetch initial page 0 only (if not already dispatched by `OpenDatasetFast`)
+            self.ensure_pages_for_range_inner(0..PAGE_SIZE.min(self.total_rows), false);
         }
     }
 
@@ -453,11 +757,7 @@ impl QuantTableDelegate {
     }
 
     fn build_col_spec(schema: &ColumnSchema, is_frozen: bool) -> DisplayColumnSpec {
-        let is_time = schema.inferred_timestamp.is_some()
-            || matches!(
-                schema.logical_type,
-                LogicalType::TimestampNs { .. } | LogicalType::Date32
-            );
+        let is_time = schema.effective_timestamp_encoding().is_some();
         let align_right = schema.logical_type.is_numeric() && !is_time;
 
         let type_hint_width: f32 = if is_time {
@@ -485,25 +785,27 @@ impl QuantTableDelegate {
     }
 
     pub fn set_format_opts(&mut self, opts: FormatOptions) {
-        self.format_opts = opts;
+        if self.format_opts != opts {
+            self.format_opts = opts;
+            self.cache.invalidate_formatting(opts);
+        }
     }
 
     pub fn set_heatmap_config(&mut self, heatmap: TableHeatmapConfig) {
+        let was_off = self.heatmap.mode == TableHeatmapMode::Off;
         self.heatmap = heatmap;
+        if heatmap.mode == TableHeatmapMode::Off {
+            self.heat_scales.fill(ColumnHeatScale::Disabled);
+        } else if was_off {
+            self.recompute_heat_scales();
+        }
     }
 
     pub fn clear_cache_for_reload(&mut self) {
+        self.preserving_reload = true;
         self.cache.clear();
         self.heat_scales.fill(ColumnHeatScale::Disabled);
         self.auto_sized_from_content = false;
-        if self.total_rows > 0 {
-            let range = if self.last_visible_rows.is_empty() {
-                0..PAGE_SIZE.min(self.total_rows)
-            } else {
-                self.last_visible_rows.clone()
-            };
-            self.ensure_pages_for_range(range);
-        }
     }
 
     /// Ingests a background data page; returns `true` if column widths were auto-fitted from content
@@ -546,25 +848,30 @@ impl QuantTableDelegate {
             self.auto_sized_from_content = true;
         }
 
-        self.cache.insert(slice);
-        self.recompute_heat_scales();
+        self.cache.insert(slice, self.format_opts);
+        if self.heatmap.mode != TableHeatmapMode::Off {
+            self.recompute_heat_scales();
+        }
         should_fit
     }
 
     /// Recomputes per-column robust `[P2, P98]` heatmap scales over currently cached `PageCache` pages
-    /// with bounded sampling (`<= 2,048` samples/col) so even 300-column wide tables stay sub-millisecond.
+    /// with bounded sampling (`<= 2,048` samples/col) and O(N) quickselect. Short-circuits in O(1) when `Off`!
     fn recompute_heat_scales(&mut self) {
         const MAX_SAMPLES_PER_COL: usize = 2048;
 
         if self.heat_scales.len() != self.columns.len() {
             self.heat_scales = vec![ColumnHeatScale::Disabled; self.columns.len()];
         }
-        if self.cache.pages.is_empty() || self.columns.is_empty() {
+        if self.heatmap.mode == TableHeatmapMode::Off
+            || self.cache.pages.is_empty()
+            || self.columns.is_empty()
+        {
             self.heat_scales.fill(ColumnHeatScale::Disabled);
             return;
         }
 
-        let total_cached_rows: usize = self.cache.pages.values().map(|p| p.row_count).sum();
+        let total_cached_rows: usize = self.cache.pages.values().map(|p| p.slice.row_count).sum();
         if total_cached_rows < 2 {
             self.heat_scales.fill(ColumnHeatScale::Disabled);
             return;
@@ -579,17 +886,13 @@ impl QuantTableDelegate {
             }
             buf.clear();
             for page in self.cache.pages.values() {
-                let col_pos = if page.col_indices.get(spec.source_col_idx)
-                    == Some(&spec.source_col_idx)
-                {
-                    Some(spec.source_col_idx)
-                } else {
-                    page.col_indices.iter().position(|&c| c == spec.source_col_idx)
-                };
-                let Some(col_data) = col_pos.and_then(|p| page.columns.get(p)) else {
+                let Some(col_pos) = page.find_col_pos(spec.source_col_idx) else {
                     continue;
                 };
-                let limit = page.row_count.min(col_data.len());
+                let Some(col_data) = page.slice.columns.get(col_pos) else {
+                    continue;
+                };
+                let limit = page.slice.row_count.min(col_data.len());
                 let mut r = 0usize;
                 while r < limit {
                     if let Some(v) = cell_to_finite_f64(col_data.cell_at(r)) {
@@ -603,6 +906,10 @@ impl QuantTableDelegate {
     }
 
     pub fn ensure_pages_for_range(&mut self, rows: Range<usize>) {
+        self.ensure_pages_for_range_inner(rows, true);
+    }
+
+    fn ensure_pages_for_range_inner(&mut self, rows: Range<usize>, with_prefetch: bool) {
         if self.total_rows == 0 || rows.start >= self.total_rows {
             return;
         }
@@ -611,12 +918,37 @@ impl QuantTableDelegate {
             return;
         }
 
-        let start_page = rows.start / PAGE_SIZE;
-        let max_page = (self.total_rows - 1) / PAGE_SIZE;
-        // Prefetch 1 extra page ahead for silky 120FPS scrolling
-        let end_page = ((clamped_end - 1) / PAGE_SIZE + 1).min(max_page);
+        if let Some(cb) = &self.on_viewport_changed {
+            cb(&self.address, rows.start, clamped_end);
+        }
 
+        let vis_start_page = rows.start / PAGE_SIZE;
+        let vis_end_page = (clamped_end - 1) / PAGE_SIZE;
+        let max_page = (self.total_rows - 1) / PAGE_SIZE;
+
+        // Direction-aware bidirectional prefetch (2 pages in scroll direction + 1 page behind),
+        // pushing prefetch pages FIRST and visible pages LAST so the worker LIFO stack pops visible pages FIRST!
+        let (start_page, end_page) = if !with_prefetch {
+            (vis_start_page, vis_end_page)
+        } else if self.scrolling_up {
+            (
+                vis_start_page.saturating_sub(2),
+                (vis_end_page + 1).min(max_page),
+            )
+        } else {
+            (
+                vis_start_page.saturating_sub(1),
+                (vis_end_page + 2).min(max_page),
+            )
+        };
+
+        let col_indices = self.projected_source_cols();
+
+        // 1. Enqueue prefetch pages first (sit deeper in worker LIFO stack)
         for page_idx in start_page..=end_page {
+            if page_idx >= vis_start_page && page_idx <= vis_end_page {
+                continue;
+            }
             if self.cache.needs_page(page_idx) {
                 self.cache.mark_in_flight(page_idx);
                 let row_offset = page_idx * PAGE_SIZE;
@@ -625,10 +957,54 @@ impl QuantTableDelegate {
                     address: self.address.clone(),
                     row_offset,
                     row_limit,
-                    col_indices: None,
+                    col_indices: col_indices.clone(),
                 });
             }
         }
+        // 2. Enqueue on-screen visible pages last (popped FIRST by worker LIFO stack!)
+        for page_idx in (vis_start_page..=vis_end_page).rev() {
+            if self.cache.needs_page(page_idx) {
+                self.cache.mark_in_flight(page_idx);
+                let row_offset = page_idx * PAGE_SIZE;
+                let row_limit = PAGE_SIZE.min(self.total_rows.saturating_sub(row_offset));
+                (self.on_request_page)(SliceRequest {
+                    address: self.address.clone(),
+                    row_offset,
+                    row_limit,
+                    col_indices: col_indices.clone(),
+                });
+            }
+        }
+    }
+
+    fn request_horizontal_expansion(&mut self, page_idx: usize, display_col_ix: usize) {
+        let bucket = display_col_ix / HORIZ_BUCKET_COLS;
+        if !self.cache.horiz_in_flight.insert((page_idx, bucket)) {
+            return;
+        }
+        let start_disp = (bucket * HORIZ_BUCKET_COLS).saturating_sub(4);
+        let end_disp = ((bucket + 1) * HORIZ_BUCKET_COLS + 8).min(self.columns.len());
+        let mut missing_src = Vec::new();
+        for disp_ix in start_disp..end_disp {
+            let src = self.columns[disp_ix].source_col_idx;
+            if !self.cache.has_col_in_page(page_idx, src) {
+                missing_src.push(src);
+            }
+        }
+        missing_src.sort_unstable();
+        missing_src.dedup();
+        if missing_src.is_empty() {
+            self.cache.horiz_in_flight.remove(&(page_idx, bucket));
+            return;
+        }
+        let row_offset = page_idx * PAGE_SIZE;
+        let row_limit = PAGE_SIZE.min(self.total_rows.saturating_sub(row_offset));
+        (self.on_request_page)(SliceRequest {
+            address: self.address.clone(),
+            row_offset,
+            row_limit,
+            col_indices: Some(missing_src),
+        });
     }
 
     /// Formats a single cell at `(row_ix, display_col_ix)` as plain text for TSV/a11y.
@@ -642,8 +1018,153 @@ impl QuantTableDelegate {
         Some(formatted.text)
     }
 
-    /// Exports current selection (rectangular Shift-range, single row, single column, or single cell)
-    /// into Excel-compatible TSV (`\t` + `\r\n`).
+    fn is_rect_fully_cached(&self, rect: SelectionRect) -> bool {
+        if self.columns.is_empty() || self.total_rows == 0 {
+            return false;
+        }
+        let max_col = self.columns.len() - 1;
+        let c0 = rect.col_start.min(max_col);
+        let c1 = rect.col_end.min(max_col);
+        let r1 = rect.row_end.min(self.total_rows - 1);
+        if rect.row_start > r1 {
+            return false;
+        }
+        let p0 = rect.row_start / PAGE_SIZE;
+        let p1 = r1 / PAGE_SIZE;
+        for p in p0..=p1 {
+            if !self.cache.has_page_loaded(p) {
+                return false;
+            }
+            for c in c0..=c1 {
+                if !self.cache.has_col_in_page(p, self.columns[c].source_col_idx) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn make_async_plan(&self, rect: SelectionRect, include_headers: bool) -> TsvExportPlan {
+        let max_col = self.columns.len() - 1;
+        let c0 = rect.col_start.min(max_col);
+        let c1 = rect.col_end.min(max_col);
+        let r1 = rect.row_end.min(self.total_rows - 1);
+        let row_start = rect.row_start.min(r1);
+        let row_end = r1 + 1;
+        let col_indices: Vec<usize> = (c0..=c1)
+            .map(|c| self.columns[c].source_col_idx)
+            .collect();
+        let schemas: Vec<ColumnSchema> = (c0..=c1)
+            .map(|c| self.columns[c].schema.clone())
+            .collect();
+        TsvExportPlan::AsyncWorker {
+            address: self.address.clone(),
+            row_start,
+            row_end,
+            col_indices,
+            schemas,
+            include_headers,
+            format_opts: self.format_opts,
+            rows: row_end - row_start,
+            cols: c1 - c0 + 1,
+        }
+    }
+
+    /// Plans a lossless TSV export: executes synchronously when all cells are in `PageCache`,
+    /// or dispatches `CopyTableRangeTsv` to the worker when the selection spans uncached pages/columns (Bug 6).
+    pub fn plan_selection_tsv(&self, table_selection: TableSelection) -> Option<TsvExportPlan> {
+        if self.columns.is_empty() || self.total_rows == 0 {
+            return None;
+        }
+
+        if let Some(rect) = self.range_rect {
+            let include_headers = rect.row_end > rect.row_start || rect.col_end > rect.col_start;
+            if self.is_rect_fully_cached(rect) {
+                let tsv = self.build_tsv_rect(rect, include_headers);
+                let rows = rect.row_end.min(self.total_rows - 1) - rect.row_start + 1;
+                let cols = rect.col_end.min(self.columns.len() - 1) - rect.col_start + 1;
+                return Some(TsvExportPlan::Immediate {
+                    tsv,
+                    status: format!("Copied {rows} × {cols} cells as TSV"),
+                });
+            }
+            return Some(self.make_async_plan(rect, include_headers));
+        }
+
+        match table_selection {
+            TableSelection::Cell(r, c) => {
+                let rect = SelectionRect {
+                    row_start: r,
+                    row_end: r,
+                    col_start: c,
+                    col_end: c,
+                };
+                if self.is_rect_fully_cached(rect) {
+                    let text = self.formatted_text_at(r, c).unwrap_or_default();
+                    Some(TsvExportPlan::Immediate {
+                        tsv: text,
+                        status: format!("Copied cell ({r}, {c})"),
+                    })
+                } else {
+                    Some(self.make_async_plan(rect, false))
+                }
+            }
+            TableSelection::Row(r) => {
+                let rect = SelectionRect {
+                    row_start: r,
+                    row_end: r,
+                    col_start: 0,
+                    col_end: self.columns.len() - 1,
+                };
+                if self.is_rect_fully_cached(rect) {
+                    let tsv = self.build_tsv_rect(rect, true);
+                    Some(TsvExportPlan::Immediate {
+                        tsv,
+                        status: format!("Copied row {r} ({} cols) as TSV", self.columns.len()),
+                    })
+                } else {
+                    Some(self.make_async_plan(rect, true))
+                }
+            }
+            TableSelection::Column(c) => {
+                let Some(col_spec) = self.columns.get(c) else {
+                    return None;
+                };
+                let start = self.last_visible_rows.start;
+                let end = self
+                    .last_visible_rows
+                    .end
+                    .min(self.total_rows)
+                    .saturating_sub(1);
+                if end < start {
+                    return None;
+                }
+                let rect = SelectionRect {
+                    row_start: start,
+                    row_end: end,
+                    col_start: c,
+                    col_end: c,
+                };
+                if self.is_rect_fully_cached(rect) {
+                    let tsv = self.build_tsv_rect(rect, true);
+                    let count = end - start + 1;
+                    Some(TsvExportPlan::Immediate {
+                        tsv,
+                        status: format!(
+                            "Copied {count} visible rows of col '{name}' as TSV",
+                            name = col_spec.schema.name
+                        ),
+                    })
+                } else {
+                    Some(self.make_async_plan(rect, true))
+                }
+            }
+            TableSelection::None => None,
+        }
+    }
+
+    /// Exports current selection from cached pages (used by unit tests).
+    #[cfg(test)]
     pub fn export_selection_tsv(&self, table_selection: TableSelection) -> Option<(String, String)> {
         if self.columns.is_empty() || self.total_rows == 0 {
             return None;
@@ -673,6 +1194,9 @@ impl QuantTableDelegate {
                 Some((tsv, format!("Copied row {r} ({} cols) as TSV", self.columns.len())))
             }
             TableSelection::Column(c) => {
+                let Some(col_spec) = self.columns.get(c) else {
+                    return None;
+                };
                 let start = self.last_visible_rows.start;
                 let end = self
                     .last_visible_rows
@@ -690,7 +1214,13 @@ impl QuantTableDelegate {
                 };
                 let tsv = self.build_tsv_rect(rect, true);
                 let count = end - start + 1;
-                Some((tsv, format!("Copied {count} visible rows of col '{name}' as TSV", name = self.columns[c].schema.name)))
+                Some((
+                    tsv,
+                    format!(
+                        "Copied {count} visible rows of col '{name}' as TSV",
+                        name = col_spec.schema.name
+                    ),
+                ))
             }
             TableSelection::None => None,
         }
@@ -822,9 +1352,33 @@ impl TableDelegate for QuantTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(spec) = self.columns.get(col_ix) else {
+        let Some(spec) = self.columns.get(col_ix).cloned() else {
             return div().into_any_element();
         };
+
+        // Track active horizontal scroll window on wide tables (> 32 cols) without thrashing
+        // on ultrawide monitors displaying > 24 columns simultaneously.
+        if !spec.is_frozen && self.columns.len() > WIDE_COL_PROJECTION_THRESHOLD {
+            const MAX_HORIZ_WINDOW: usize = 64;
+            let len = self.columns.len();
+            if col_ix < self.active_horiz_cols.start {
+                let new_start = col_ix.saturating_sub(8);
+                let new_end = self
+                    .active_horiz_cols
+                    .end
+                    .min(new_start + MAX_HORIZ_WINDOW)
+                    .max((col_ix + 16).min(len));
+                self.active_horiz_cols = new_start..new_end;
+            } else if col_ix >= self.active_horiz_cols.end {
+                let new_end = (col_ix + 16).min(len);
+                let new_start = self
+                    .active_horiz_cols
+                    .start
+                    .max(new_end.saturating_sub(MAX_HORIZ_WINDOW))
+                    .min(col_ix.saturating_sub(8));
+                self.active_horiz_cols = new_start..new_end;
+            }
+        }
 
         let theme = cx.theme();
         let mono_font = theme.mono_font_family.clone();
@@ -863,15 +1417,29 @@ impl TableDelegate for QuantTableDelegate {
             }),
         );
 
-        let Some(cell_ref) = self.cache.get_cell(row_ix, spec.source_col_idx) else {
+        let page_idx = row_ix / PAGE_SIZE;
+        let fmt_opts = self.format_opts;
+        let cached_fmt = if let Some(page) = self.cache.pages.get_mut(&page_idx) {
+            let local_row = row_ix.saturating_sub(page.slice.row_offset);
+            if local_row < page.slice.row_count && page.find_col_pos(spec.source_col_idx).is_none()
+            {
+                // Vertical page is already cached, but horizontal scroll uncovered an unprojected column!
+                self.request_horizontal_expansion(page_idx, col_ix);
+                None
+            } else {
+                page.get_or_format_cell(local_row, &spec, fmt_opts).cloned()
+            }
+        } else {
+            None
+        };
+
+        let Some(formatted) = cached_fmt else {
             return cell_box
                 .text_color(theme.muted_foreground.opacity(0.5))
                 .font_family(mono_font)
                 .child("···")
                 .into_any_element();
         };
-
-        let formatted = format_cell(cell_ref, &spec.schema, self.format_opts);
 
         if let Some(badge) = formatted.badge {
             return cell_box
@@ -892,7 +1460,7 @@ impl TableDelegate for QuantTableDelegate {
         // Subtle Pandas-style value coloring (`Tint` or `Bar`), skipped when cell is inside selection rect
         let mut micro_bar: Option<AnyElement> = None;
         if !in_range && self.heatmap.mode != TableHeatmapMode::Off {
-            if let Some(val) = cell_to_finite_f64(cell_ref) {
+            if let Some(val) = formatted.finite_val {
                 let scale = self
                     .heat_scales
                     .get(col_ix)
@@ -1052,8 +1620,12 @@ impl TableDelegate for QuantTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) {
+        if !self.last_visible_rows.is_empty() && visible_range.start != self.last_visible_rows.start
+        {
+            self.scrolling_up = visible_range.start < self.last_visible_rows.start;
+        }
         self.last_visible_rows = visible_range.clone();
-        self.ensure_pages_for_range(visible_range);
+        self.ensure_pages_for_range_inner(visible_range, true);
     }
 }
 
@@ -1226,6 +1798,16 @@ mod tests {
         assert_eq!(
             compute_column_heat_scale(&[42.0, 42.0, 42.0]),
             ColumnHeatScale::Disabled
+        );
+
+        // 3-element unsorted column -> true median (2.0), never corrupted by unpartitioned max (190.0)
+        assert_eq!(
+            compute_column_heat_scale(&[1.0, 190.0, 2.0]),
+            ColumnHeatScale::Sequential {
+                lo: 1.0,
+                mid: 2.0,
+                hi: 190.0
+            }
         );
 
         // Eligibility checks

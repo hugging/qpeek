@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,15 +8,17 @@ use arrow_ipc::reader::{read_footer_length, FileReaderBuilder, StreamReader};
 use arrow_ipc::{root_as_footer, root_as_message, CompressionType, MessageHeader, MetadataVersion};
 use arrow_schema::SchemaRef;
 use qpeek_core::{
-    detect_supported_file, has_symbol_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, open_shared_readonly, ChartDataResult, ChartSeriesKind,
+    clean_file_stem, detect_supported_file_fast, evict_file_leases, global_cache_record,
+    global_cache_remove, global_cache_touch, has_symbol_column_hint, has_time_column_hint,
+    infer_column_timestamp_encoding_f64, infer_column_timestamp_encoding_i64, open_leased_readonly,
+    read_decoded_stream_unlocked, truncate_utf8_preview, ChartDataResult, ChartSeriesKind,
     ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema, CompressionKind, DataSource,
     DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, LogicalType, OhlcvBar,
     QpeekError, QpeekResult, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler,
-    TableSlice, TimestampEncoding, TreeNode, TreeNodeKind,
+    TableSlice, TimestampEncoding, TreeNode, TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
-use crate::convert::{batches_to_columns, map_arrow_type};
+use crate::convert::{batches_to_columns, map_arrow_type, reorder_projected_columns};
 use crate::pandas_meta::PandasMetadata;
 
 const ARROW_MAGIC: &[u8; 6] = b"ARROW1";
@@ -24,8 +26,12 @@ const FEATHER_V1_MAGIC: &[u8; 4] = b"FEA1";
 const CONTINUATION_MARKER: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 
 const MAX_CACHED_ARROW_ENTRIES: usize = 16;
-/// Soft byte cap (256 MiB) across cached decompressed `.arrow.gz`/`.feather.zst` buffers & indices.
 const MAX_CACHED_ARROW_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum size of a single decoded `RecordBatch` retained in the hot scroll window cache (`32 MiB`).
+const MAX_HOT_BATCH_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+const CHART_SUBBATCH_MAX_ROWS: usize = 8_192;
+const TAIL_PREFETCH_BYTES: usize = 256 * 1024;
+const MAX_EAGER_TS_SAMPLE_COLS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArrowContainerKind {
@@ -73,13 +79,24 @@ struct BatchSpan {
     index: usize,
     start_row: usize,
     num_rows: usize,
+    /// Exact byte offset of this `RecordBatch` message in an IPC `.arrows` stream (enables `O(1)` seek!).
+    stream_offset: Option<u64>,
 }
 
 enum ArrowBacking {
-    /// Uncompressed file on disk: zero-hold handle, O(1) seek-read-drop per slice.
+    /// Uncompressed file on disk: zero-hold handle (with 250ms SMB micro-lease during bursts).
     File(PathBuf),
     /// Decompressed bytes in memory for `.arrow.gz` / `.feather.zst` / `.ipc.gz`.
     Memory(Arc<Vec<u8>>),
+}
+
+/// Small 2-slot hot cache of recently decompressed projected `RecordBatch`es inside one Arrow file,
+/// eliminating 20× repeated decompression when scrolling 512-row pages inside a 65k/1M-row ZSTD batch.
+#[derive(Clone)]
+struct DecodedBatchSlot {
+    batch_index: usize,
+    projected_cols: Vec<usize>,
+    batch: RecordBatch,
 }
 
 struct CachedArrowIndex {
@@ -91,8 +108,12 @@ struct CachedArrowIndex {
     schema: SchemaRef,
     custom_metadata: HashMap<String, String>,
     batches: Vec<BatchSpan>,
+    /// Schema + any DictionaryBatch messages needed as prefix to `O(1)`-seek any `RecordBatch` in an `.arrows` stream!
+    stream_prefix_bytes: Vec<u8>,
     total_rows: usize,
     backing: ArrowBacking,
+    inferred_ts_cache: Mutex<Option<HashMap<usize, TimestampEncoding>>>,
+    hot_batches: Mutex<VecDeque<DecodedBatchSlot>>,
 }
 
 impl CachedArrowIndex {
@@ -101,7 +122,15 @@ impl CachedArrowIndex {
             ArrowBacking::File(_) => 0,
             ArrowBacking::Memory(b) => b.len(),
         };
-        mem + self.batches.len() * std::mem::size_of::<BatchSpan>() + 1024
+        let hot_bytes: usize = self
+            .hot_batches
+            .lock()
+            .map(|hb| hb.iter().map(|s| s.batch.get_array_memory_size()).sum())
+            .unwrap_or(0);
+        mem + self.stream_prefix_bytes.len()
+            + self.batches.len() * std::mem::size_of::<BatchSpan>()
+            + hot_bytes
+            + 1024
     }
 
     fn format_version_label(&self) -> &'static str {
@@ -135,14 +164,15 @@ impl CachedArrowIndex {
     }
 }
 
+#[derive(Default)]
+struct ArrowLruState {
+    entries: HashMap<PathBuf, Arc<CachedArrowIndex>>,
+    order: VecDeque<PathBuf>,
+}
+
 /// Pure-Rust Apache Arrow IPC / Feather v2 engine (`arrow-ipc` + `arrow-array`).
-///
-/// Supports Arrow IPC Files (Feather v2) and Arrow IPC Streams (`.arrow`, `.arrows`,
-/// `.feather`, `.ipc`, `.ftr` + outer `.gz` / `.zst`) with Uncompressed, ZSTD, and LZ4 codecs.
-/// Strictly enforces **Zero-Hold Handle** on uncompressed files and metadata-only batch indexing.
 pub struct ArrowEngine {
-    cache: Mutex<HashMap<PathBuf, Arc<CachedArrowIndex>>>,
-    lru: Mutex<Vec<PathBuf>>,
+    state: Mutex<ArrowLruState>,
 }
 
 impl Default for ArrowEngine {
@@ -154,20 +184,26 @@ impl Default for ArrowEngine {
 impl ArrowEngine {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
-            lru: Mutex::new(Vec::new()),
+            state: Mutex::new(ArrowLruState::default()),
         }
     }
 
     fn load_or_refresh(&self, path: &Path) -> QpeekResult<Arc<CachedArrowIndex>> {
         let current_stamp = FileStamp::capture(path)?;
-        {
-            let guard = self.cache.lock().unwrap();
-            if let Some(cached) = guard.get(path) {
+        let mut stale = false;
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(cached) = st.entries.get(path).cloned() {
                 if cached.stamp == current_stamp {
-                    return Ok(cached.clone());
+                    st.order.retain(|k| k != path);
+                    st.order.push_back(path.to_path_buf());
+                    global_cache_touch(FileFormat::Arrow, path);
+                    return Ok(cached);
                 }
+                stale = true;
             }
+        }
+        if stale {
+            evict_file_leases(Some(path));
         }
 
         let built = Arc::new(build_arrow_index(path, current_stamp)?);
@@ -176,24 +212,27 @@ impl ArrowEngine {
     }
 
     fn put_cache(&self, key: PathBuf, value: Arc<CachedArrowIndex>) {
-        let mut cache = self.cache.lock().unwrap();
-        let mut lru = self.lru.lock().unwrap();
-        lru.retain(|k| k != &key);
-        cache.remove(&key);
-
         let incoming = value.approx_ram_bytes();
-        let mut total_bytes: usize = cache.values().map(|v| v.approx_ram_bytes()).sum();
-        while !lru.is_empty()
-            && (lru.len() >= MAX_CACHED_ARROW_ENTRIES
-                || total_bytes.saturating_add(incoming) > MAX_CACHED_ARROW_BYTES)
-        {
-            let evict = lru.remove(0);
-            if let Some(old) = cache.remove(&evict) {
-                total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes());
+        if let Ok(mut st) = self.state.lock() {
+            st.order.retain(|k| k != &key);
+            st.entries.remove(&key);
+
+            let mut total_bytes: usize = st.entries.values().map(|v| v.approx_ram_bytes()).sum();
+            while !st.order.is_empty()
+                && (st.order.len() >= MAX_CACHED_ARROW_ENTRIES
+                    || total_bytes.saturating_add(incoming) > MAX_CACHED_ARROW_BYTES)
+            {
+                if let Some(evict) = st.order.pop_front() {
+                    if let Some(old) = st.entries.remove(&evict) {
+                        total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes());
+                        global_cache_remove(FileFormat::Arrow, Some(&evict));
+                    }
+                }
             }
+            st.order.push_back(key.clone());
+            st.entries.insert(key.clone(), value);
         }
-        lru.push(key.clone());
-        cache.insert(key, value);
+        global_cache_record(FileFormat::Arrow, &key, incoming);
     }
 }
 
@@ -202,6 +241,20 @@ fn read_exact_at<R: Read + Seek>(reader: &mut R, offset: u64, len: usize) -> std
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+fn strip_ipc_message_prefix(meta_buf: &[u8]) -> &[u8] {
+    if meta_buf.len() >= 8 && meta_buf[..4] == CONTINUATION_MARKER {
+        let len = i32::from_le_bytes(meta_buf[4..8].try_into().unwrap()).max(0) as usize;
+        let end = (8 + len).min(meta_buf.len());
+        &meta_buf[8..end]
+    } else if meta_buf.len() >= 4 {
+        let len = i32::from_le_bytes(meta_buf[..4].try_into().unwrap()).max(0) as usize;
+        let end = (4 + len).min(meta_buf.len());
+        &meta_buf[4..end]
+    } else {
+        meta_buf
+    }
 }
 
 fn inspect_ipc_file_metadata<R: Read + Seek>(
@@ -222,9 +275,13 @@ fn inspect_ipc_file_metadata<R: Read + Seek>(
         ));
     }
 
-    let trailer = read_exact_at(reader, total_len - 10, 10)
-        .map_err(|e| QpeekError::engine("Arrow", format!("Failed to read IPC footer trailer: {e}")))?;
-    let trailer_arr: [u8; 10] = trailer.try_into().unwrap();
+    // Single SMB-friendly tail prefetch (256 KB) captures both the 10-byte trailer and 99% of IPC footers!
+    let tail_size = total_len.min(TAIL_PREFETCH_BYTES as u64) as usize;
+    let tail_start = total_len - tail_size as u64;
+    let tail_buf = read_exact_at(reader, tail_start, tail_size)
+        .map_err(|e| QpeekError::engine("Arrow", format!("Failed to read IPC tail buffer: {e}")))?;
+
+    let trailer_arr: [u8; 10] = tail_buf[tail_size - 10..tail_size].try_into().unwrap();
     let footer_len = read_footer_length(trailer_arr)
         .map_err(|e| QpeekError::engine("Arrow", format!("Invalid IPC footer length: {e}")))?;
 
@@ -235,28 +292,44 @@ fn inspect_ipc_file_metadata<R: Read + Seek>(
         ));
     }
 
-    let footer_bytes = read_exact_at(reader, total_len - 10 - footer_len as u64, footer_len)
-        .map_err(|e| QpeekError::engine("Arrow", format!("Failed to read IPC footer: {e}")))?;
-    let footer = root_as_footer(&footer_bytes)
-        .map_err(|e| QpeekError::engine("Arrow", format!("Invalid FlatBuffer IPC footer: {e}")))?;
+    let footer_start = total_len - 10 - footer_len as u64;
+    let owned_footer;
+    let footer_bytes: &[u8] = if footer_start >= tail_start {
+        let rel = (footer_start - tail_start) as usize;
+        &tail_buf[rel..rel + footer_len]
+    } else {
+        owned_footer = read_exact_at(reader, footer_start, footer_len)
+            .map_err(|e| QpeekError::engine("Arrow", format!("Failed to read IPC footer: {e}")))?;
+        &owned_footer
+    };
 
+    let footer = root_as_footer(footer_bytes)
+        .map_err(|e| QpeekError::engine("Arrow", format!("Invalid FlatBuffer IPC footer: {e}")))?;
     let ipc_version = Some(footer.version());
 
-    // Build FileReader solely to parse schema & custom metadata with arrow-ipc's canonical logic.
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| QpeekError::engine("Arrow", format!("Seek failed: {e}")))?;
-    let file_reader = FileReaderBuilder::new()
-        .build(&mut *reader)
-        .map_err(|e| QpeekError::engine("Arrow", format!("Failed to open Arrow IPC File: {e}")))?;
-    let schema = file_reader.schema();
-    let custom_metadata = file_reader.custom_metadata().clone();
-    drop(file_reader);
+    // Parse Schema & custom_metadata directly from the already-in-memory Footer FlatBuffer
+    // (zero extra disk reads, and preserves all columns instead of projecting empty!).
+    let mut custom_metadata = HashMap::new();
+    if let Some(kvs) = footer.custom_metadata() {
+        for kv in kvs.iter() {
+            if let Some(k) = kv.key() {
+                custom_metadata.insert(k.to_string(), kv.value().unwrap_or("").to_string());
+            }
+        }
+    }
 
-    // Inspect each RecordBatch's FlatBuffer metadata block WITHOUT reading/decompressing body buffers.
+    let fb_schema = footer.schema().ok_or_else(|| {
+        QpeekError::engine("Arrow", "Missing Schema table in Arrow IPC Footer")
+    })?;
+    let schema: SchemaRef = Arc::new(arrow_ipc::convert::fb_to_schema(fb_schema));
+
+    // Inspect each RecordBatch's FlatBuffer metadata block WITHOUT reading/decompressing body buffers,
+    // coalescing reads that fall inside a rolling 256 KB window (and reusing `tail_buf` when at tail).
     let mut batches = Vec::new();
     let mut cursor_row = 0usize;
     let mut codec: Option<IpcCodecSummary> = None;
+    let mut window_start: u64 = 0;
+    let mut window_buf: Vec<u8> = Vec::new();
 
     if let Some(blocks) = footer.recordBatches() {
         batches.reserve(blocks.len());
@@ -264,53 +337,92 @@ fn inspect_ipc_file_metadata<R: Read + Seek>(
             let offset = block.offset();
             let meta_len = block.metaDataLength();
             if offset < 0 || meta_len <= 0 {
-                continue;
+                return Err(QpeekError::engine(
+                    "Arrow",
+                    format!("Invalid RecordBatch #{idx} block descriptor in IPC footer"),
+                ));
             }
-            let meta_buf = read_exact_at(reader, offset as u64, meta_len as usize).map_err(|e| {
+            let off_u64 = offset as u64;
+            let len_usize = meta_len as usize;
+            let end_u64 = off_u64.saturating_add(len_usize as u64);
+            if end_u64 > total_len {
+                return Err(QpeekError::engine(
+                    "Arrow",
+                    format!("RecordBatch #{idx} metadata extends past EOF"),
+                ));
+            }
+
+            let single_buf;
+            let meta_slice: &[u8] = if off_u64 >= tail_start && end_u64 <= total_len {
+                let rel = (off_u64 - tail_start) as usize;
+                &tail_buf[rel..rel + len_usize]
+            } else if !window_buf.is_empty()
+                && off_u64 >= window_start
+                && end_u64 <= window_start + window_buf.len() as u64
+            {
+                let rel = (off_u64 - window_start) as usize;
+                &window_buf[rel..rel + len_usize]
+            } else if len_usize <= 64 * 1024 {
+                let fetch_len = (total_len - off_u64)
+                    .min(256 * 1024)
+                    .max(len_usize as u64) as usize;
+                window_buf = read_exact_at(reader, off_u64, fetch_len).map_err(|e| {
+                    QpeekError::engine(
+                        "Arrow",
+                        format!("Failed to read RecordBatch #{idx} metadata: {e}"),
+                    )
+                })?;
+                window_start = off_u64;
+                &window_buf[..len_usize]
+            } else {
+                single_buf = read_exact_at(reader, off_u64, len_usize).map_err(|e| {
+                    QpeekError::engine(
+                        "Arrow",
+                        format!("Failed to read RecordBatch #{idx} metadata: {e}"),
+                    )
+                })?;
+                &single_buf
+            };
+
+            let fb_slice = strip_ipc_message_prefix(meta_slice);
+            let msg = root_as_message(fb_slice).map_err(|e| {
                 QpeekError::engine(
                     "Arrow",
-                    format!("Failed to read RecordBatch #{idx} metadata: {e}"),
+                    format!("Corrupt FlatBuffer header on RecordBatch #{idx}: {e}"),
                 )
             })?;
 
-            // Strip optional continuation (0xFFFF_FFFF) + 4-byte message length prefix
-            let fb_slice = if meta_buf.len() >= 8 && meta_buf[..4] == CONTINUATION_MARKER {
-                let len = i32::from_le_bytes(meta_buf[4..8].try_into().unwrap()).max(0) as usize;
-                let end = (8 + len).min(meta_buf.len());
-                &meta_buf[8..end]
-            } else if meta_buf.len() >= 4 {
-                let len = i32::from_le_bytes(meta_buf[..4].try_into().unwrap()).max(0) as usize;
-                let end = (4 + len).min(meta_buf.len());
-                &meta_buf[4..end]
-            } else {
-                &meta_buf[..]
-            };
-
-            if let Ok(msg) = root_as_message(fb_slice) {
-                if msg.header_type() == MessageHeader::RecordBatch {
-                    if let Some(rb) = msg.header_as_record_batch() {
-                        let num_rows = rb.length().max(0) as usize;
-                        let comp = rb.compression().map(|c| c.codec());
-                        codec = Some(match codec {
-                            None => match comp {
-                                None => IpcCodecSummary::Uncompressed,
-                                Some(c) if c == CompressionType::LZ4_FRAME => {
-                                    IpcCodecSummary::Lz4Frame
-                                }
-                                Some(c) if c == CompressionType::ZSTD => IpcCodecSummary::Zstd,
-                                Some(_) => IpcCodecSummary::Mixed,
-                            },
-                            Some(prev) => prev.merge(comp),
-                        });
-                        batches.push(BatchSpan {
-                            index: idx,
-                            start_row: cursor_row,
-                            num_rows,
-                        });
-                        cursor_row = cursor_row.saturating_add(num_rows);
-                    }
-                }
+            if msg.header_type() != MessageHeader::RecordBatch {
+                return Err(QpeekError::engine(
+                    "Arrow",
+                    format!(
+                        "Expected RecordBatch header on block #{idx}, got {:?}",
+                        msg.header_type()
+                    ),
+                ));
             }
+            let rb = msg.header_as_record_batch().ok_or_else(|| {
+                QpeekError::engine("Arrow", format!("Missing RecordBatch table on block #{idx}"))
+            })?;
+
+            let num_rows = rb.length().max(0) as usize;
+            let comp = rb.compression().map(|c| c.codec());
+            codec = Some(match codec {
+                None => match comp {
+                    None => IpcCodecSummary::Uncompressed,
+                    Some(c) if c == CompressionType::LZ4_FRAME => IpcCodecSummary::Lz4Frame,
+                    Some(c) if c == CompressionType::ZSTD => IpcCodecSummary::Zstd,
+                    Some(_) => IpcCodecSummary::Mixed,
+                },
+                Some(prev) => prev.merge(comp),
+            });
+            batches.push(BatchSpan {
+                index: idx,
+                start_row: cursor_row,
+                num_rows,
+                stream_offset: None,
+            });
+            cursor_row = cursor_row.saturating_add(num_rows);
         }
     }
 
@@ -333,9 +445,9 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
     SchemaRef,
     HashMap<String, String>,
     Vec<BatchSpan>,
+    Vec<u8>,
     usize,
 )> {
-    // First validate & parse Schema via StreamReader
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| QpeekError::engine("Arrow", format!("Seek failed: {e}")))?;
@@ -344,13 +456,15 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
     let schema = stream_reader.schema();
     drop(stream_reader);
 
-    // Fast metadata-only scan over stream messages (skipping bodyLength bytes via Seek)
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| QpeekError::engine("Arrow", format!("Seek failed: {e}")))?;
+    let mut buf_reader = BufReader::with_capacity(512 * 1024, &mut *reader);
 
     let mut pos = 0u64;
     let mut batches = Vec::new();
+    let mut stream_prefix_bytes: Vec<u8> = Vec::new();
+    let mut can_direct_seek = true;
     let mut batch_idx = 0usize;
     let mut cursor_row = 0usize;
     let mut ipc_version: Option<MetadataVersion> = None;
@@ -358,26 +472,31 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
     let mut scan_ok = true;
 
     while pos + 4 <= total_len {
+        let msg_start_offset = pos;
         let mut word = [0u8; 4];
-        if reader.read_exact(&mut word).is_err() {
+        if buf_reader.read_exact(&mut word).is_err() {
             scan_ok = false;
             break;
         }
         pos += 4;
+
+        let mut raw_header_prefix = Vec::with_capacity(8);
+        raw_header_prefix.extend_from_slice(&word);
 
         let meta_len: usize = if word == CONTINUATION_MARKER {
             if pos + 4 > total_len {
                 break;
             }
             let mut len_bytes = [0u8; 4];
-            if reader.read_exact(&mut len_bytes).is_err() {
+            if buf_reader.read_exact(&mut len_bytes).is_err() {
                 scan_ok = false;
                 break;
             }
             pos += 4;
+            raw_header_prefix.extend_from_slice(&len_bytes);
             let l = i32::from_le_bytes(len_bytes);
             if l <= 0 {
-                break; // End-of-stream marker
+                break;
             }
             l as usize
         } else {
@@ -388,12 +507,17 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
             l as usize
         };
 
-        if pos + (meta_len as u64) > total_len {
+        const MAX_IPC_META_LEN: usize = 64 * 1024 * 1024;
+        if meta_len > MAX_IPC_META_LEN
+            || pos
+                .checked_add(meta_len as u64)
+                .is_none_or(|end| end > total_len)
+        {
             scan_ok = false;
             break;
         }
         let mut meta_buf = vec![0u8; meta_len];
-        if reader.read_exact(&mut meta_buf).is_err() {
+        if buf_reader.read_exact(&mut meta_buf).is_err() {
             scan_ok = false;
             break;
         }
@@ -407,7 +531,53 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
             ipc_version = Some(msg.version());
         }
 
-        if msg.header_type() == MessageHeader::RecordBatch {
+        let body_len_raw = msg.bodyLength();
+        if body_len_raw < 0 {
+            scan_ok = false;
+            break;
+        }
+        let body_len = body_len_raw as u64;
+        if pos
+            .checked_add(body_len)
+            .is_none_or(|end| end > total_len)
+        {
+            scan_ok = false;
+            break;
+        }
+        let hdr_type = msg.header_type();
+
+        if hdr_type == MessageHeader::Schema || hdr_type == MessageHeader::DictionaryBatch {
+            // Capture Schema + any initial DictionaryBatch messages (up to 16 MiB) so we can
+            // prepend them when `O(1)`-seeking directly to any `RecordBatch` in the stream!
+            let msg_total_u64 = (raw_header_prefix.len() as u64)
+                .saturating_add(meta_buf.len() as u64)
+                .saturating_add(body_len);
+            if can_direct_seek
+                && batches.is_empty()
+                && (stream_prefix_bytes.len() as u64).saturating_add(msg_total_u64)
+                    <= 16 * 1024 * 1024
+            {
+                stream_prefix_bytes.extend_from_slice(&raw_header_prefix);
+                stream_prefix_bytes.extend_from_slice(&meta_buf);
+                if body_len > 0 {
+                    let old_len = stream_prefix_bytes.len();
+                    let body_usize = body_len as usize;
+                    stream_prefix_bytes.resize(old_len + body_usize, 0);
+                    if buf_reader
+                        .read_exact(&mut stream_prefix_bytes[old_len..])
+                        .is_err()
+                    {
+                        scan_ok = false;
+                        break;
+                    }
+                    pos += body_len;
+                    continue;
+                }
+            } else if hdr_type == MessageHeader::DictionaryBatch {
+                // Mid-stream delta dictionary update requires sequential replay
+                can_direct_seek = false;
+            }
+        } else if hdr_type == MessageHeader::RecordBatch {
             if let Some(rb) = msg.header_as_record_batch() {
                 let num_rows = rb.length().max(0) as usize;
                 let comp = rb.compression().map(|c| c.codec());
@@ -424,25 +594,33 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
                     index: batch_idx,
                     start_row: cursor_row,
                     num_rows,
+                    stream_offset: Some(msg_start_offset),
                 });
                 batch_idx += 1;
                 cursor_row = cursor_row.saturating_add(num_rows);
             }
         }
 
-        let body_len = msg.bodyLength().max(0) as u64;
         if body_len > 0 {
             pos = pos.saturating_add(body_len);
-            if reader.seek(SeekFrom::Start(pos)).is_err() {
+            if buf_reader.seek(SeekFrom::Start(pos)).is_err() {
                 scan_ok = false;
                 break;
             }
         }
     }
+    drop(buf_reader);
+
+    if !can_direct_seek || stream_prefix_bytes.is_empty() {
+        stream_prefix_bytes.clear();
+        for b in &mut batches {
+            b.stream_offset = None;
+        }
+    }
 
     if !scan_ok {
-        // Safe fallback: count rows through official StreamReader
         batches.clear();
+        stream_prefix_bytes.clear();
         cursor_row = 0;
         reader
             .seek(SeekFrom::Start(0))
@@ -457,6 +635,7 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
                 index: idx,
                 start_row: cursor_row,
                 num_rows: n,
+                stream_offset: None,
             });
             cursor_row = cursor_row.saturating_add(n);
         }
@@ -468,6 +647,7 @@ fn inspect_ipc_stream_metadata<R: Read + Seek>(
         schema,
         HashMap::new(),
         batches,
+        stream_prefix_bytes,
         cursor_row,
     ))
 }
@@ -506,62 +686,70 @@ fn detect_container_from_seekable<R: Read + Seek>(
 }
 
 fn build_arrow_index(path: &Path, stamp: FileStamp) -> QpeekResult<CachedArrowIndex> {
-    let outer_compression = detect_supported_file(path)
+    let outer_compression = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
 
     let (backing, total_len) = match outer_compression {
         CompressionKind::None => (ArrowBacking::File(path.to_path_buf()), stamp.size_bytes),
-        CompressionKind::Gzip | CompressionKind::Zstd => {
-            let mut file = open_shared_readonly(path)?;
-            let mut raw = Vec::with_capacity(stamp.size_bytes as usize);
-            file.read_to_end(&mut raw)
-                .map_err(|e| QpeekError::io(path, e))?;
-            drop(file);
-
-            let decompressed = match outer_compression {
-                CompressionKind::Gzip => {
-                    let mut dec = flate2::read::GzDecoder::new(raw.as_slice());
-                    let mut out = Vec::new();
-                    dec.read_to_end(&mut out)
-                        .map_err(|e| QpeekError::engine("Arrow", format!("gzip decode error: {e}")))?;
-                    out
-                }
-                CompressionKind::Zstd => zstd::stream::decode_all(raw.as_slice())
-                    .map_err(|e| QpeekError::engine("Arrow", format!("zstd decode error: {e}")))?,
-                CompressionKind::None => unreachable!(),
-            };
+        CompressionKind::Gzip => {
+            let (_, decompressed) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |br| {
+                    Ok(flate2::read::GzDecoder::new(br))
+                })?;
+            let len = decompressed.len() as u64;
+            (ArrowBacking::Memory(Arc::new(decompressed)), len)
+        }
+        CompressionKind::Zstd => {
+            let (_, decompressed) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |br| {
+                    zstd::stream::read::Decoder::new(br)
+                        .map_err(|e| QpeekError::engine("Arrow", format!("zstd init error: {e}")))
+                })?;
             let len = decompressed.len() as u64;
             (ArrowBacking::Memory(Arc::new(decompressed)), len)
         }
     };
 
-    let (container, ipc_version, codec, schema, custom_metadata, batches, total_rows) =
-        match &backing {
-            ArrowBacking::File(p) => {
-                let mut file = open_shared_readonly(p)?;
-                let container = detect_container_from_seekable(&mut file, total_len)?;
-                let res = match container {
-                    ArrowContainerKind::File => inspect_ipc_file_metadata(&mut file, total_len)?,
-                    ArrowContainerKind::Stream => {
-                        inspect_ipc_stream_metadata(&mut file, total_len)?
-                    }
-                };
-                drop(file);
-                (container, res.0, res.1, res.2, res.3, res.4, res.5)
+    let (
+        container,
+        ipc_version,
+        codec,
+        schema,
+        custom_metadata,
+        batches,
+        stream_prefix_bytes,
+        total_rows,
+    ) = match &backing {
+        ArrowBacking::File(p) => {
+            let mut file = open_leased_readonly(p)?;
+            let container = detect_container_from_seekable(&mut file, total_len)?;
+            match container {
+                ArrowContainerKind::File => {
+                    let r = inspect_ipc_file_metadata(&mut file, total_len)?;
+                    (container, r.0, r.1, r.2, r.3, r.4, Vec::new(), r.5)
+                }
+                ArrowContainerKind::Stream => {
+                    let r = inspect_ipc_stream_metadata(&mut file, total_len)?;
+                    (container, r.0, r.1, r.2, r.3, r.4, r.5, r.6)
+                }
             }
-            ArrowBacking::Memory(bytes) => {
-                let mut cursor = Cursor::new(bytes.as_slice());
-                let container = detect_container_from_seekable(&mut cursor, total_len)?;
-                let res = match container {
-                    ArrowContainerKind::File => inspect_ipc_file_metadata(&mut cursor, total_len)?,
-                    ArrowContainerKind::Stream => {
-                        inspect_ipc_stream_metadata(&mut cursor, total_len)?
-                    }
-                };
-                (container, res.0, res.1, res.2, res.3, res.4, res.5)
+        }
+        ArrowBacking::Memory(bytes) => {
+            let mut cursor = Cursor::new(bytes.as_slice());
+            let container = detect_container_from_seekable(&mut cursor, total_len)?;
+            match container {
+                ArrowContainerKind::File => {
+                    let r = inspect_ipc_file_metadata(&mut cursor, total_len)?;
+                    (container, r.0, r.1, r.2, r.3, r.4, Vec::new(), r.5)
+                }
+                ArrowContainerKind::Stream => {
+                    let r = inspect_ipc_stream_metadata(&mut cursor, total_len)?;
+                    (container, r.0, r.1, r.2, r.3, r.4, r.5, r.6)
+                }
             }
-        };
+        }
+    };
 
     Ok(CachedArrowIndex {
         stamp,
@@ -572,13 +760,86 @@ fn build_arrow_index(path: &Path, stamp: FileStamp) -> QpeekResult<CachedArrowIn
         schema,
         custom_metadata,
         batches,
+        stream_prefix_bytes,
         total_rows,
         backing,
+        inferred_ts_cache: Mutex::new(None),
+        hot_batches: Mutex::new(VecDeque::with_capacity(2)),
     })
 }
 
+fn try_slice_from_hot_cache(
+    index: &CachedArrowIndex,
+    span: &BatchSpan,
+    unique_sorted_cols: &[usize],
+    row_offset: usize,
+    target_end: usize,
+) -> Option<RecordBatch> {
+    let guard = index.hot_batches.lock().ok()?;
+    let slot = guard
+        .iter()
+        .find(|s| s.batch_index == span.index && s.projected_cols == unique_sorted_cols)?;
+    let b_len = slot.batch.num_rows();
+    let slice_start = row_offset.saturating_sub(span.start_row).min(b_len);
+    let slice_end = target_end.saturating_sub(span.start_row).min(b_len);
+    (slice_end > slice_start).then(|| slot.batch.slice(slice_start, slice_end - slice_start))
+}
+
+fn cache_hot_batch(
+    index: &CachedArrowIndex,
+    batch_index: usize,
+    unique_sorted_cols: &[usize],
+    batch: &RecordBatch,
+) {
+    // Only cache multi-page batches (`> 512` rows) that fit comfortably in 32 MiB
+    if batch.num_rows() <= 512 || batch.get_array_memory_size() > MAX_HOT_BATCH_WINDOW_BYTES {
+        return;
+    }
+    if let Ok(mut guard) = index.hot_batches.lock() {
+        guard.retain(|s| !(s.batch_index == batch_index && s.projected_cols == unique_sorted_cols));
+        if guard.len() >= 2 {
+            guard.pop_front();
+        }
+        guard.push_back(DecodedBatchSlot {
+            batch_index,
+            projected_cols: unique_sorted_cols.to_vec(),
+            batch: batch.clone(),
+        });
+    }
+    if let ArrowBacking::File(path) = &index.backing {
+        global_cache_record(FileFormat::Arrow, path, index.approx_ram_bytes());
+    }
+}
+
+fn try_read_all_from_hot_cache(
+    index: &CachedArrowIndex,
+    row_offset: usize,
+    row_limit: usize,
+    unique_sorted_cols: &[usize],
+) -> Option<Vec<RecordBatch>> {
+    let target_end = row_offset.saturating_add(row_limit);
+    let overlapping: Vec<&BatchSpan> = index
+        .batches
+        .iter()
+        .filter(|b| {
+            let b_end = b.start_row.saturating_add(b.num_rows);
+            b_end > row_offset && b.start_row < target_end
+        })
+        .collect();
+    if overlapping.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut hits = Vec::with_capacity(overlapping.len());
+    for span in &overlapping {
+        let sliced =
+            try_slice_from_hot_cache(index, span, unique_sorted_cols, row_offset, target_end)?;
+        hits.push(sliced);
+    }
+    Some(hits)
+}
+
 fn read_projected_from_seekable<R: Read + Seek>(
-    reader: R,
+    mut reader: R,
     index: &CachedArrowIndex,
     row_offset: usize,
     row_limit: usize,
@@ -587,28 +848,54 @@ fn read_projected_from_seekable<R: Read + Seek>(
     let target_end = row_offset.saturating_add(row_limit);
     let mut out = Vec::new();
 
+    let overlapping: Vec<&BatchSpan> = index
+        .batches
+        .iter()
+        .filter(|b| {
+            let b_end = b.start_row.saturating_add(b.num_rows);
+            b_end > row_offset && b.start_row < target_end
+        })
+        .collect();
+    if overlapping.is_empty() {
+        return Ok(out);
+    }
+
+    // Fast path: check if ALL overlapping batches are already in the hot decoded batch window!
+    let mut hot_hits = Vec::with_capacity(overlapping.len());
+    for span in &overlapping {
+        if let Some(sliced) =
+            try_slice_from_hot_cache(index, span, unique_sorted_cols, row_offset, target_end)
+        {
+            hot_hits.push(sliced);
+        } else {
+            hot_hits.clear();
+            break;
+        }
+    }
+    if !hot_hits.is_empty() && hot_hits.len() == overlapping.len() {
+        return Ok(hot_hits);
+    }
+
     match index.container {
         ArrowContainerKind::File => {
-            let overlapping: Vec<&BatchSpan> = index
-                .batches
-                .iter()
-                .filter(|b| {
-                    let b_end = b.start_row.saturating_add(b.num_rows);
-                    b_end > row_offset && b.start_row < target_end
-                })
-                .collect();
-            if overlapping.is_empty() {
-                return Ok(out);
-            }
-
             let mut file_reader = FileReaderBuilder::new()
                 .with_projection(unique_sorted_cols.to_vec())
-                .build(BufReader::new(reader))
+                .build(BufReader::with_capacity(256 * 1024, reader))
                 .map_err(|e| {
                     QpeekError::engine("Arrow", format!("Failed to build IPC FileReader: {e}"))
                 })?;
 
             for span in overlapping {
+                if let Some(sliced) = try_slice_from_hot_cache(
+                    index,
+                    span,
+                    unique_sorted_cols,
+                    row_offset,
+                    target_end,
+                ) {
+                    out.push(sliced);
+                    continue;
+                }
                 file_reader.set_index(span.index).map_err(|e| {
                     QpeekError::engine(
                         "Arrow",
@@ -623,6 +910,7 @@ fn read_projected_from_seekable<R: Read + Seek>(
                     if b_len == 0 {
                         continue;
                     }
+                    cache_hot_batch(index, span.index, unique_sorted_cols, &batch);
                     let slice_start = row_offset.saturating_sub(span.start_row).min(b_len);
                     let slice_end = target_end.saturating_sub(span.start_row).min(b_len);
                     if slice_end > slice_start {
@@ -632,15 +920,65 @@ fn read_projected_from_seekable<R: Read + Seek>(
             }
         }
         ArrowContainerKind::Stream => {
-            let stream_reader =
-                StreamReader::try_new_buffered(reader, Some(unique_sorted_cols.to_vec())).map_err(
-                    |e| {
-                        QpeekError::engine("Arrow", format!("Failed to build IPC StreamReader: {e}"))
-                    },
-                )?;
+            // `O(1)` direct byte seek into `.arrows` stream whenever `stream_offset` + `stream_prefix_bytes` are available!
+            if let Some(seek_off) = overlapping[0].stream_offset {
+                if !index.stream_prefix_bytes.is_empty() {
+                    reader.seek(SeekFrom::Start(seek_off)).map_err(|e| {
+                        QpeekError::engine("Arrow", format!("Stream seek failed: {e}"))
+                    })?;
+                    let chained = Cursor::new(index.stream_prefix_bytes.as_slice()).chain(
+                        BufReader::with_capacity(256 * 1024, reader),
+                    );
+                    let mut stream_reader = StreamReader::try_new_buffered(
+                        chained,
+                        Some(unique_sorted_cols.to_vec()),
+                    )
+                    .map_err(|e| {
+                        QpeekError::engine(
+                            "Arrow",
+                            format!("Failed to build seeked IPC StreamReader: {e}"),
+                        )
+                    })?;
+
+                    let first_idx = overlapping[0].index;
+                    let last_idx = overlapping.last().unwrap().index;
+                    for cur_idx in first_idx..=last_idx {
+                        let Some(batch_res) = stream_reader.next() else {
+                            break;
+                        };
+                        let batch = batch_res.map_err(|e| {
+                            QpeekError::engine(
+                                "Arrow",
+                                format!("Failed to decode IPC stream batch: {e}"),
+                            )
+                        })?;
+                        let b_len = batch.num_rows();
+                        if b_len == 0 {
+                            continue;
+                        }
+                        let span = &index.batches[cur_idx];
+                        cache_hot_batch(index, span.index, unique_sorted_cols, &batch);
+                        let slice_start = row_offset.saturating_sub(span.start_row).min(b_len);
+                        let slice_end = target_end.saturating_sub(span.start_row).min(b_len);
+                        if slice_end > slice_start {
+                            out.push(batch.slice(slice_start, slice_end - slice_start));
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+
+            // Fallback sequential stream scan (e.g. mid-stream delta DictionaryBatch)
+            let stream_reader = StreamReader::try_new_buffered(
+                BufReader::with_capacity(256 * 1024, reader),
+                Some(unique_sorted_cols.to_vec()),
+            )
+            .map_err(|e| {
+                QpeekError::engine("Arrow", format!("Failed to build IPC StreamReader: {e}"))
+            })?;
 
             let mut cursor = 0usize;
-            for batch_res in stream_reader {
+            for (b_idx, batch_res) in stream_reader.enumerate() {
                 let batch = batch_res.map_err(|e| {
                     QpeekError::engine("Arrow", format!("Failed to decode IPC stream batch: {e}"))
                 })?;
@@ -655,6 +993,7 @@ fn read_projected_from_seekable<R: Read + Seek>(
                 if b_start >= target_end {
                     break;
                 }
+                cache_hot_batch(index, b_idx, unique_sorted_cols, &batch);
                 let slice_start = row_offset.saturating_sub(b_start).min(b_len);
                 let slice_end = target_end.saturating_sub(b_start).min(b_len);
                 if slice_end > slice_start {
@@ -671,13 +1010,12 @@ fn read_projected_from_seekable<R: Read + Seek>(
 }
 
 fn stream_projected_from_seekable<R, F>(
-    reader: R,
+    mut reader: R,
     index: &CachedArrowIndex,
     row_offset: usize,
     row_limit: usize,
     col_indices: &[usize],
     unique_sorted_cols: &[usize],
-    pos_map: &HashMap<usize, usize>,
     mut on_batch: F,
 ) -> QpeekResult<usize>
 where
@@ -687,37 +1025,43 @@ where
     let target_end = row_offset.saturating_add(row_limit);
     let mut scanned = 0usize;
 
+    // Sub-slice large RecordBatches (e.g. single 5M-row Feather batch) into <= 8,192-row windows
+    // so `ColumnData` + `to_f64_vec()` peak RAM stays strictly O(8,192) (~256 KB instead of 500 MB)!
     let mut emit_batch = |batch: RecordBatch| {
-        let n = batch.num_rows();
-        if n == 0 {
-            return;
+        let total_n = batch.num_rows();
+        let mut sub_off = 0usize;
+        while sub_off < total_n {
+            let sub_len = CHART_SUBBATCH_MAX_ROWS.min(total_n - sub_off);
+            let sub = if sub_off == 0 && sub_len == total_n {
+                batch.clone()
+            } else {
+                batch.slice(sub_off, sub_len)
+            };
+            let sorted_cols = batches_to_columns(&[sub], unique_sorted_cols.len());
+            let ordered = reorder_projected_columns(sorted_cols, unique_sorted_cols, col_indices);
+            on_batch(scanned, &ordered);
+            scanned += sub_len;
+            sub_off += sub_len;
         }
-        let sorted_cols = batches_to_columns(&[batch], unique_sorted_cols.len());
-        let ordered: Vec<ColumnData> = col_indices
-            .iter()
-            .map(|col_id| sorted_cols[pos_map[col_id]].clone())
-            .collect();
-        on_batch(scanned, &ordered);
-        scanned += n;
     };
+
+    let overlapping: Vec<&BatchSpan> = index
+        .batches
+        .iter()
+        .filter(|b| {
+            let b_end = b.start_row.saturating_add(b.num_rows);
+            b_end > row_offset && b.start_row < target_end
+        })
+        .collect();
+    if overlapping.is_empty() {
+        return Ok(0);
+    }
 
     match index.container {
         ArrowContainerKind::File => {
-            let overlapping: Vec<&BatchSpan> = index
-                .batches
-                .iter()
-                .filter(|b| {
-                    let b_end = b.start_row.saturating_add(b.num_rows);
-                    b_end > row_offset && b.start_row < target_end
-                })
-                .collect();
-            if overlapping.is_empty() {
-                return Ok(0);
-            }
-
             let mut file_reader = FileReaderBuilder::new()
                 .with_projection(unique_sorted_cols.to_vec())
-                .build(BufReader::new(reader))
+                .build(BufReader::with_capacity(512 * 1024, reader))
                 .map_err(|e| {
                     QpeekError::engine("Arrow", format!("Failed to build IPC FileReader: {e}"))
                 })?;
@@ -743,12 +1087,56 @@ where
             }
         }
         ArrowContainerKind::Stream => {
-            let stream_reader =
-                StreamReader::try_new_buffered(reader, Some(unique_sorted_cols.to_vec())).map_err(
-                    |e| {
-                        QpeekError::engine("Arrow", format!("Failed to build IPC StreamReader: {e}"))
-                    },
-                )?;
+            if let Some(seek_off) = overlapping[0].stream_offset {
+                if !index.stream_prefix_bytes.is_empty() {
+                    reader.seek(SeekFrom::Start(seek_off)).map_err(|e| {
+                        QpeekError::engine("Arrow", format!("Stream seek failed: {e}"))
+                    })?;
+                    let chained = Cursor::new(index.stream_prefix_bytes.as_slice()).chain(
+                        BufReader::with_capacity(512 * 1024, reader),
+                    );
+                    let mut stream_reader = StreamReader::try_new_buffered(
+                        chained,
+                        Some(unique_sorted_cols.to_vec()),
+                    )
+                    .map_err(|e| {
+                        QpeekError::engine(
+                            "Arrow",
+                            format!("Failed to build seeked IPC StreamReader: {e}"),
+                        )
+                    })?;
+
+                    let first_idx = overlapping[0].index;
+                    let last_idx = overlapping.last().unwrap().index;
+                    for cur_idx in first_idx..=last_idx {
+                        let Some(batch_res) = stream_reader.next() else {
+                            break;
+                        };
+                        let batch = batch_res.map_err(|e| {
+                            QpeekError::engine(
+                                "Arrow",
+                                format!("Failed to decode IPC stream batch: {e}"),
+                            )
+                        })?;
+                        let b_len = batch.num_rows();
+                        let span = &index.batches[cur_idx];
+                        let slice_start = row_offset.saturating_sub(span.start_row).min(b_len);
+                        let slice_end = target_end.saturating_sub(span.start_row).min(b_len);
+                        if slice_end > slice_start {
+                            emit_batch(batch.slice(slice_start, slice_end - slice_start));
+                        }
+                    }
+                    return Ok(scanned);
+                }
+            }
+
+            let stream_reader = StreamReader::try_new_buffered(
+                BufReader::with_capacity(512 * 1024, reader),
+                Some(unique_sorted_cols.to_vec()),
+            )
+            .map_err(|e| {
+                QpeekError::engine("Arrow", format!("Failed to build IPC StreamReader: {e}"))
+            })?;
 
             let mut cursor = 0usize;
             for batch_res in stream_reader {
@@ -811,34 +1199,42 @@ fn read_projected_columns(
     unique_sorted_cols.sort_unstable();
     unique_sorted_cols.dedup();
 
-    let batches = match &index.backing {
-        ArrowBacking::File(path) => {
-            let file = open_shared_readonly(path)?;
-            read_projected_from_seekable(file, index, row_offset, clamped_limit, &unique_sorted_cols)?
-        }
-        ArrowBacking::Memory(bytes) => {
-            let cursor = Cursor::new(bytes.as_slice());
-            read_projected_from_seekable(
-                cursor,
-                index,
-                row_offset,
-                clamped_limit,
-                &unique_sorted_cols,
-            )?
+    // Check hot decoded RecordBatch cache BEFORE opening/leasing the OS file handle!
+    let batches = if let Some(hot_batches) =
+        try_read_all_from_hot_cache(index, row_offset, clamped_limit, &unique_sorted_cols)
+    {
+        hot_batches
+    } else {
+        match &index.backing {
+            ArrowBacking::File(path) => {
+                let file = open_leased_readonly(path)?;
+                read_projected_from_seekable(
+                    file,
+                    index,
+                    row_offset,
+                    clamped_limit,
+                    &unique_sorted_cols,
+                )?
+            }
+            ArrowBacking::Memory(bytes) => {
+                let cursor = Cursor::new(bytes.as_slice());
+                read_projected_from_seekable(
+                    cursor,
+                    index,
+                    row_offset,
+                    clamped_limit,
+                    &unique_sorted_cols,
+                )?
+            }
         }
     };
 
     let sorted_cols = batches_to_columns(&batches, unique_sorted_cols.len());
-    let pos_map: HashMap<usize, usize> = unique_sorted_cols
-        .iter()
-        .enumerate()
-        .map(|(pos, &col_id)| (col_id, pos))
-        .collect();
-
-    Ok(col_indices
-        .iter()
-        .map(|col_id| sorted_cols[pos_map[col_id]].clone())
-        .collect())
+    Ok(reorder_projected_columns(
+        sorted_cols,
+        &unique_sorted_cols,
+        col_indices,
+    ))
 }
 
 fn stream_projected_batches<F>(
@@ -873,15 +1269,9 @@ where
     unique_sorted_cols.sort_unstable();
     unique_sorted_cols.dedup();
 
-    let pos_map: HashMap<usize, usize> = unique_sorted_cols
-        .iter()
-        .enumerate()
-        .map(|(pos, &col_id)| (col_id, pos))
-        .collect();
-
     match &index.backing {
         ArrowBacking::File(path) => {
-            let file = open_shared_readonly(path)?;
+            let file = open_leased_readonly(path)?;
             stream_projected_from_seekable(
                 file,
                 index,
@@ -889,7 +1279,6 @@ where
                 clamped_limit,
                 col_indices,
                 &unique_sorted_cols,
-                &pos_map,
                 on_batch,
             )
         }
@@ -902,22 +1291,9 @@ where
                 clamped_limit,
                 col_indices,
                 &unique_sorted_cols,
-                &pos_map,
                 on_batch,
             )
         }
-    }
-}
-
-fn format_preview(val: &str) -> String {
-    if val.len() > 240 {
-        let mut end = 240;
-        while !val.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}... ({} bytes)", &val[..end], val.len())
-    } else {
-        val.to_string()
     }
 }
 
@@ -930,12 +1306,7 @@ impl DataSource for ArrowEngine {
         let index = self.load_or_refresh(path)?;
         let total_rows = index.total_rows;
         let total_cols = index.schema.fields().len();
-
-        let table_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("table")
-            .to_string();
+        let table_name = clean_file_stem(path).to_string();
 
         let dtype_summary = match index.container {
             ArrowContainerKind::File => "Arrow / Feather v2",
@@ -986,7 +1357,6 @@ impl DataSource for ArrowEngine {
             value: index.batches.len().to_string(),
         });
 
-        // Merge schema metadata + footer custom metadata
         let mut merged_meta: Vec<(&String, &String)> = arrow_schema.metadata().iter().collect();
         for (k, v) in &index.custom_metadata {
             if !arrow_schema.metadata().contains_key(k) {
@@ -1001,56 +1371,77 @@ impl DataSource for ArrowEngine {
                 attributes.push(KeyValueAttr {
                     key: "pandas".to_string(),
                     dtype: "json".to_string(),
-                    value: format_preview(v),
+                    value: truncate_utf8_preview(v, 240, true),
                 });
             } else {
                 attributes.push(KeyValueAttr {
                     key: k.clone(),
                     dtype: "string".to_string(),
-                    value: format_preview(v),
+                    value: truncate_utf8_preview(v, 240, true),
                 });
             }
         }
 
-        // Lightweight 32-row timestamp inference on candidate numeric columns
-        let mut candidate_cols = Vec::new();
-        for (idx, field) in arrow_schema.fields().iter().enumerate() {
-            let (logical, explicit_ts) = map_arrow_type(field.data_type());
-            if explicit_ts.is_none()
-                && matches!(
-                    logical,
-                    LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Float64
-                )
-            {
-                candidate_cols.push(idx);
-            }
-        }
-
-        let mut inferred_by_col: HashMap<usize, TimestampEncoding> = HashMap::new();
-        if total_rows > 0 && !candidate_cols.is_empty() {
-            if let Ok(sample_cols) = read_projected_columns(&index, 0, 32, &candidate_cols) {
-                for (pos, &col_idx) in candidate_cols.iter().enumerate() {
-                    let field_name = arrow_schema.field(col_idx).name();
-                    let inferred = match &sample_cols[pos] {
-                        ColumnData::Int64 { values, .. } => {
-                            infer_column_timestamp_encoding_i64(field_name, values)
+        let cached_ts = index.inferred_ts_cache.lock().ok().and_then(|g| g.clone());
+        let inferred_by_col = match cached_ts {
+            Some(map) => map,
+            None => {
+                let mut hinted_cols = Vec::new();
+                let mut leading_cols = Vec::new();
+                for (idx, field) in arrow_schema.fields().iter().enumerate() {
+                    let (logical, explicit_ts) = map_arrow_type(field.data_type());
+                    if explicit_ts.is_none()
+                        && matches!(
+                            logical,
+                            LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Float64
+                        )
+                    {
+                        if has_time_column_hint(field.name()) {
+                            hinted_cols.push(idx);
+                        } else if idx < 16 {
+                            leading_cols.push(idx);
                         }
-                        ColumnData::UInt64 { values, .. } => {
-                            let i64s: Vec<i64> =
-                                values.iter().filter_map(|&v| i64::try_from(v).ok()).collect();
-                            infer_column_timestamp_encoding_i64(field_name, &i64s)
-                        }
-                        ColumnData::Float64 { values, .. } => {
-                            infer_column_timestamp_encoding_f64(field_name, values)
-                        }
-                        _ => None,
-                    };
-                    if let Some(enc) = inferred {
-                        inferred_by_col.insert(col_idx, enc);
                     }
                 }
+                let mut candidate_cols = hinted_cols;
+                for idx in leading_cols {
+                    if candidate_cols.len() >= MAX_EAGER_TS_SAMPLE_COLS {
+                        break;
+                    }
+                    candidate_cols.push(idx);
+                }
+                candidate_cols.sort_unstable();
+                candidate_cols.dedup();
+
+                let mut map: HashMap<usize, TimestampEncoding> = HashMap::new();
+                if total_rows > 0 && !candidate_cols.is_empty() {
+                    if let Ok(sample_cols) = read_projected_columns(&index, 0, 32, &candidate_cols) {
+                        for (pos, &col_idx) in candidate_cols.iter().enumerate() {
+                            let field_name = arrow_schema.field(col_idx).name();
+                            let col = &sample_cols[pos];
+                            let inferred = match col {
+                                ColumnData::Int64 { .. } | ColumnData::UInt64 { .. } => {
+                                    let vals = col.valid_i64_samples(32);
+                                    infer_column_timestamp_encoding_i64(field_name, &vals)
+                                }
+                                ColumnData::Float64 { .. } => {
+                                    let vals = col.valid_f64_samples(32);
+                                    infer_column_timestamp_encoding_f64(field_name, &vals)
+                                }
+                                _ => None,
+                            };
+                            if let Some(enc) = inferred {
+                                map.insert(col_idx, enc);
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = index.inferred_ts_cache.lock() {
+                    *guard = Some(map.clone());
+                }
+                map
             }
-        }
+        };
 
         let mut has_frozen_timestamp = false;
         let mut columns = Vec::with_capacity(col_count);
@@ -1121,6 +1512,11 @@ impl DataSource for ArrowEngine {
 
         let columns = read_projected_columns(&index, req.row_offset, req.row_limit, &col_indices)?;
         let row_count = columns.first().map_or(0, ColumnData::len);
+        global_cache_record(
+            FileFormat::Arrow,
+            &req.address.file_path,
+            index.approx_ram_bytes(),
+        );
 
         Ok(TableSlice {
             address: req.address.clone(),
@@ -1135,7 +1531,6 @@ impl DataSource for ArrowEngine {
 
     fn read_chart_series(&self, req: &ChartSeriesRequest) -> QpeekResult<ChartDataResult> {
         let index = self.load_or_refresh(&req.address.file_path)?;
-        let meta = self.inspect_dataset_meta(&req.address)?;
         let total_rows = index.total_rows;
 
         if total_rows == 0 || req.row_start >= total_rows {
@@ -1169,10 +1564,11 @@ impl DataSource for ArrowEngine {
                 let mut downsamplers: Vec<(String, StreamingLineDownsampler)> = y_cols
                     .iter()
                     .map(|&col_idx| {
-                        let name = meta
-                            .columns
+                        let name = index
+                            .schema
+                            .fields()
                             .get(col_idx)
-                            .map(|c| c.name.clone())
+                            .map(|f| f.name().clone())
                             .unwrap_or_else(|| format!("col_{col_idx}"));
                         (
                             name,
@@ -1292,17 +1688,36 @@ impl DataSource for ArrowEngine {
     }
 
     fn invalidate_cache(&self, path: Option<&Path>) {
-        let mut cache = self.cache.lock().unwrap();
-        let mut lru = self.lru.lock().unwrap();
-        match path {
-            Some(p) => {
-                cache.remove(p);
-                lru.retain(|k| k != p);
+        if let Ok(mut st) = self.state.lock() {
+            match path {
+                Some(p) => {
+                    st.entries.remove(p);
+                    st.order.retain(|k| k != p);
+                }
+                None => {
+                    st.entries.clear();
+                    st.order.clear();
+                }
             }
-            None => {
-                cache.clear();
-                lru.clear();
-            }
+        }
+        global_cache_remove(FileFormat::Arrow, path);
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        let mut evicted = Vec::new();
+        if let Ok(mut st) = self.state.lock() {
+            st.entries.retain(|k, _| {
+                if k.starts_with(dir_prefix) {
+                    evicted.push(k.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            st.order.retain(|k| !k.starts_with(dir_prefix));
+        }
+        for p in evicted {
+            global_cache_remove(FileFormat::Arrow, Some(&p));
         }
     }
 }
@@ -1421,7 +1836,6 @@ mod tests {
             );
             assert!(meta.columns[1].frozen_by_default);
 
-            // Slice crossing batch boundary [45..65) with out-of-order projection [5, 1]
             let slice = engine
                 .read_table_slice(&SliceRequest {
                     address: addr.clone(),
@@ -1436,7 +1850,6 @@ mod tests {
             assert_eq!(slice.columns[0].cell_at(19), CellRef::Float64(3566.0));
             assert_eq!(slice.columns[1].cell_at(0), CellRef::Str("IF0005"));
 
-            // Streaming Candlestick chart
             let candles = engine
                 .read_chart_series(&ChartSeriesRequest {
                     address: addr.clone(),
@@ -1468,7 +1881,6 @@ mod tests {
             }
         }
 
-        // Verify streaming downsampling engages above 5,000 rows on ZSTD Feather v2
         let big_path = dir.path().join("big_zstd.feather");
         {
             let schema = sample_schema_with_pandas();
@@ -1520,7 +1932,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = ArrowEngine::new();
 
-        // 1. Arrow IPC Stream with LZ4
         let stream_path = dir.path().join("ticks.arrows");
         write_ipc_stream(&stream_path, Some(CompressionType::LZ4_FRAME));
 
@@ -1546,7 +1957,6 @@ mod tests {
         assert_eq!(slice.columns[1].cell_at(0), CellRef::Float64(3537.0));
         assert_eq!(slice.columns[1].cell_at(14), CellRef::Float64(3551.0));
 
-        // 2. Outer .ipc.gz wrapper over ZSTD IPC File
         let raw_ipc = dir.path().join("inner.ipc");
         write_ipc_file(&raw_ipc, Some(CompressionType::ZSTD));
         let gz_path = dir.path().join("outer.ipc.gz");
@@ -1561,8 +1971,11 @@ mod tests {
         let gz_meta = engine.inspect_dataset_meta(&gz_addr).unwrap();
         assert_eq!(gz_meta.row_count, 120);
         assert!(gz_meta.storage_summary.as_deref().unwrap().contains("gzip"));
+        assert_eq!(
+            engine.inspect_file_tree(&gz_path).unwrap().1[0].name,
+            "outer"
+        );
 
-        // 3. Feather v1 clear error
         let v1_path = dir.path().join("legacy.feather");
         fs::write(&v1_path, b"FEA1dummy_payloadFEA1").unwrap();
         let err = engine.inspect_file_tree(&v1_path).unwrap_err();

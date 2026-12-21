@@ -9,6 +9,7 @@ authors.workspace = true
 arrow-array.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
+bytes.workspace = true
 flate2.workspace = true
 parquet.workspace = true
 qpeek-core.workspace = true

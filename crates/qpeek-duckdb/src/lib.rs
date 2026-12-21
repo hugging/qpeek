@@ -3,16 +3,18 @@ pub mod ffi;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qpeek_core::{
-    detect_supported_file, has_symbol_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, open_shared_readonly, ChartDataResult, ChartSeriesKind,
-    ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema, CompressionKind, DataSource,
-    DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, LogicalType, OhlcvBar,
-    QpeekError, QpeekResult, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler,
-    TableSlice, TreeNode, TreeNodeKind,
+    detect_supported_file_fast, global_cache_record, global_cache_remove, global_cache_touch,
+    has_symbol_column_hint, infer_column_timestamp_encoding_f64,
+    infer_column_timestamp_encoding_i64, is_network_path, open_shared_readonly, ChartDataResult,
+    ChartSeriesKind, ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema,
+    CompactStringBuilder, CompressionKind, DataSource, DatasetAddress, DatasetMeta, FileFormat,
+    FileStamp, KeyValueAttr, LogicalType, OhlcvBar, QpeekError, QpeekResult, SliceRequest,
+    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TimestampEncoding, TreeNode,
+    TreeNodeKind,
 };
 
 use crate::ffi::{
@@ -92,19 +94,38 @@ struct DuckDbColumnMeta {
     type_info: DuckDbTypeInfo,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct DuckDbObjectInfo {
     schema_name: String,
     name: String,
     kind: DuckDbObjectKind,
     sql: String,
-    row_count: usize,
+    row_count: AtomicUsize,
+    row_count_exact: AtomicBool,
     columns: Vec<DuckDbColumnMeta>,
     /// True if evaluating the view failed (e.g. broken external path) so we still show the rest of the DB.
     broken_reason: Option<String>,
 }
 
 impl DuckDbObjectInfo {
+    #[inline]
+    fn current_row_count(&self) -> usize {
+        self.row_count.load(Ordering::Relaxed)
+    }
+
+    fn ensure_exact_row_count(&self, db: &CachedDuckDb, original_path: &Path) -> usize {
+        if self.row_count_exact.load(Ordering::Acquire) {
+            return self.row_count.load(Ordering::Relaxed);
+        }
+        if let Ok(conn) = db.open_conn(original_path) {
+            if let Ok(exact) = query_exact_row_count(&conn, &self.qualified_sql()) {
+                self.row_count.store(exact, Ordering::Relaxed);
+                self.row_count_exact.store(true, Ordering::Release);
+                return exact;
+            }
+        }
+        self.row_count.load(Ordering::Relaxed)
+    }
     fn internal_path(&self) -> String {
         format!(
             "{}{}/{}",
@@ -186,14 +207,19 @@ impl DuckDbEngine {
             let cache = self.cache.lock().unwrap();
             if let Some(entry) = cache.get(path) {
                 if entry.stamp == stamp {
+                    let mut lru = self.lru.lock().unwrap();
+                    lru.retain(|p| p != path);
+                    lru.push(path.to_path_buf());
+                    global_cache_touch(FileFormat::DuckDb, path);
                     return Ok(entry.clone());
                 }
             }
         }
 
-        let compression = detect_supported_file(path)
+        let compression = detect_supported_file_fast(path)
             .map(|d| d.compression)
             .unwrap_or(CompressionKind::None);
+        let is_smb = compression == CompressionKind::None && is_network_path(path);
 
         let temp_db = match compression {
             CompressionKind::None => None,
@@ -208,9 +234,14 @@ impl DuckDbEngine {
             .unwrap_or(path);
         let conn = DuckDbConn::open_readonly(open_path)?;
         let duckdb_version = conn.version().to_string();
-        let (objects, schema_count) = inspect_catalog(&conn)?;
+        let (objects, schema_count) = inspect_catalog(&conn, is_smb)?;
         drop(conn); // Zero-Hold Handle!
 
+        let approx_bytes = 4096
+            + objects
+                .iter()
+                .map(|o| 256 + o.sql.len() + o.columns.len() * 192)
+                .sum::<usize>();
         let entry = Arc::new(CachedDuckDb {
             stamp,
             compression,
@@ -226,10 +257,12 @@ impl DuckDbEngine {
             cache.insert(path.to_path_buf(), entry.clone());
             lru.retain(|p| p != path);
             lru.push(path.to_path_buf());
+            global_cache_record(FileFormat::DuckDb, path, approx_bytes);
             while lru.len() > MAX_CACHED_DUCKDB_ENTRIES {
                 if let Some(oldest) = lru.first().cloned() {
                     lru.remove(0);
                     cache.remove(&oldest);
+                    global_cache_remove(FileFormat::DuckDb, Some(&oldest));
                 }
             }
         }
@@ -347,13 +380,14 @@ impl DataSource for DuckDbEngine {
 
         let columns: Vec<ColumnSchema> = obj.columns.iter().map(|c| c.schema.clone()).collect();
         let col_count = columns.len();
+        let exact_rows = obj.ensure_exact_row_count(&db, &address.file_path);
 
         Ok(DatasetMeta {
             address: address.clone(),
             file_stamp: db.stamp,
-            row_count: obj.row_count,
+            row_count: exact_rows,
             col_count,
-            raw_shape: vec![obj.row_count, col_count],
+            raw_shape: vec![exact_rows, col_count],
             columns,
             attributes,
             storage_summary: Some(db.storage_summary()),
@@ -378,7 +412,7 @@ impl DataSource for DuckDbEngine {
             )));
         }
 
-        let total_rows = obj.row_count;
+        let total_rows = obj.ensure_exact_row_count(&db, &req.address.file_path);
         let col_indices: Vec<usize> = match &req.col_indices {
             Some(list) => list
                 .iter()
@@ -484,7 +518,7 @@ impl DataSource for DuckDbEngine {
         }
 
         let obj = find_object(&db, &req.address.internal_path)?;
-        let total_rows = obj.row_count;
+        let total_rows = obj.ensure_exact_row_count(&db, &req.address.file_path);
         if total_rows == 0 || req.row_start >= total_rows {
             return match &req.kind {
                 ChartSeriesKind::Line { .. } => Ok(ChartDataResult::Lines {
@@ -707,11 +741,28 @@ impl DataSource for DuckDbEngine {
             Some(p) => {
                 cache.remove(p);
                 lru.retain(|k| k != p);
+                global_cache_remove(FileFormat::DuckDb, Some(p));
             }
             None => {
                 cache.clear();
                 lru.clear();
+                global_cache_remove(FileFormat::DuckDb, None);
             }
+        }
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        let mut cache = self.cache.lock().unwrap();
+        let mut lru = self.lru.lock().unwrap();
+        let victims: Vec<PathBuf> = cache
+            .keys()
+            .filter(|p| p.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            cache.remove(&v);
+            lru.retain(|k| k != &v);
+            global_cache_remove(FileFormat::DuckDb, Some(&v));
         }
     }
 }
@@ -720,7 +771,10 @@ impl DataSource for DuckDbEngine {
 // Catalog Introspection & Overview Table Builders
 // ============================================================================
 
-fn inspect_catalog(conn: &DuckDbConn) -> QpeekResult<(Vec<DuckDbObjectInfo>, usize)> {
+fn inspect_catalog(
+    conn: &DuckDbConn,
+    defer_view_counts: bool,
+) -> QpeekResult<(Vec<DuckDbObjectInfo>, usize)> {
     let mut raw_entries: Vec<(String, String, DuckDbObjectKind, String)> = Vec::new();
 
     // 1. All non-internal base tables across all schemas
@@ -768,7 +822,7 @@ fn inspect_catalog(conn: &DuckDbConn) -> QpeekResult<(Vec<DuckDbObjectInfo>, usi
 
     for (schema_name, name, kind, sql) in raw_entries {
         distinct_schemas.insert(schema_name.clone());
-        let obj = inspect_single_object(conn, schema_name, name, kind, sql);
+        let obj = inspect_single_object(conn, schema_name, name, kind, sql, defer_view_counts);
         objects.push(obj);
     }
 
@@ -781,6 +835,7 @@ fn inspect_single_object(
     name: String,
     kind: DuckDbObjectKind,
     sql: String,
+    defer_view_counts: bool,
 ) -> DuckDbObjectInfo {
     let qualified = format!("{}.{}", quote_ident(&schema_name), quote_ident(&name));
 
@@ -812,7 +867,8 @@ fn inspect_single_object(
                 name,
                 kind,
                 sql,
-                row_count: 0,
+                row_count: AtomicUsize::new(0),
+                row_count_exact: AtomicBool::new(true),
                 columns: Vec::new(),
                 broken_reason: Some(err.to_string()),
             };
@@ -830,7 +886,9 @@ fn inspect_single_object(
     // Collect numeric samples for smart timestamp encoding inference on integer/float columns
     let mut int_samples: Vec<Vec<i64>> = vec![Vec::new(); ncols];
     let mut flt_samples: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let mut sampled_rows = 0usize;
     while let Some(chunk) = res.fetch_chunk() {
+        sampled_rows += chunk.len();
         for r in 0..chunk.len() {
             for c in 0..ncols {
                 let ti = col_types[c];
@@ -858,8 +916,13 @@ fn inspect_single_object(
     }
     drop(res);
 
-    // Step C: Exact row count (O(1) metadata read on base tables; evaluated on views)
-    let row_count = query_exact_row_count(conn, &qualified).unwrap_or(0);
+    // Step C: Exact row count (O(1) metadata read on base tables; deferred on SMB views unless <= 31 rows)
+    let (row_count_val, row_count_exact) =
+        if defer_view_counts && kind == DuckDbObjectKind::View && sampled_rows >= SAMPLE_ROWS_FOR_META {
+            (sampled_rows, false)
+        } else {
+            (query_exact_row_count(conn, &qualified).unwrap_or(0), true)
+        };
 
     let mut columns = Vec::with_capacity(ncols);
     for c in 0..ncols {
@@ -871,17 +934,17 @@ fn inspect_single_object(
             .unwrap_or_else(|| (default_type_name(ti.type_id).to_string(), true));
 
         let logical_type = map_duckdb_logical_type(ti);
-        let inferred_timestamp = if matches!(
-            logical_type,
-            LogicalType::TimestampNs { .. } | LogicalType::Date32
-        ) {
-            None
-        } else if !int_samples[c].is_empty() {
-            infer_column_timestamp_encoding_i64(&col_name, &int_samples[c])
-        } else if !flt_samples[c].is_empty() {
-            infer_column_timestamp_encoding_f64(&col_name, &flt_samples[c])
-        } else {
-            None
+        let inferred_timestamp = match &logical_type {
+            LogicalType::Date32 => Some(TimestampEncoding::EpochDays),
+            LogicalType::TimestampNs { tz: None } => Some(TimestampEncoding::CivilNanos),
+            LogicalType::TimestampNs { tz: Some(_) } => Some(TimestampEncoding::EpochNanos),
+            _ if !int_samples[c].is_empty() => {
+                infer_column_timestamp_encoding_i64(&col_name, &int_samples[c])
+            }
+            _ if !flt_samples[c].is_empty() => {
+                infer_column_timestamp_encoding_f64(&col_name, &flt_samples[c])
+            }
+            _ => None,
         };
 
         let is_time = matches!(
@@ -911,7 +974,8 @@ fn inspect_single_object(
         name,
         kind,
         sql,
-        row_count,
+        row_count: AtomicUsize::new(row_count_val),
+        row_count_exact: AtomicBool::new(row_count_exact),
         columns,
         broken_reason: None,
     }
@@ -948,9 +1012,15 @@ fn build_object_tree_node(path: &Path, obj: &DuckDbObjectInfo) -> TreeNode {
     let internal_path = obj.internal_path();
     let address = DatasetAddress::new(path, FileFormat::DuckDb, &internal_path);
     let ncols = obj.columns.len();
+    let nrows = obj.current_row_count();
+    let row_prefix = if obj.row_count_exact.load(Ordering::Relaxed) {
+        ""
+    } else {
+        "≥"
+    };
     let badge = match obj.kind {
-        DuckDbObjectKind::Table => format!("[{}×{}]", obj.row_count, ncols),
-        DuckDbObjectKind::View => format!("VIEW [{}×{}]", obj.row_count, ncols),
+        DuckDbObjectKind::Table => format!("[{row_prefix}{nrows}×{ncols}]"),
+        DuckDbObjectKind::View => format!("VIEW [{row_prefix}{nrows}×{ncols}]"),
     };
 
     TreeNode {
@@ -958,7 +1028,7 @@ fn build_object_tree_node(path: &Path, obj: &DuckDbObjectInfo) -> TreeNode {
         name: obj.name.clone(),
         kind: TreeNodeKind::Dataset {
             address,
-            shape: vec![obj.row_count, ncols],
+            shape: vec![nrows, ncols],
             dtype_summary: obj.kind.label().to_string(),
         },
         expandable: false,
@@ -1052,7 +1122,10 @@ fn build_root_overview_slice(req: &SliceRequest, db: &CachedDuckDb) -> TableSlic
                 validity: None,
             },
             3 => ColumnData::Int64 {
-                values: slice_objs.iter().map(|o| o.row_count as i64).collect(),
+                values: slice_objs
+                    .iter()
+                    .map(|o| o.current_row_count() as i64)
+                    .collect(),
                 validity: None,
             },
             4 => ColumnData::Int64 {
@@ -1217,10 +1290,9 @@ fn empty_column_data(logical: &LogicalType) -> ColumnData {
             validity: None,
         },
         LogicalType::Null => ColumnData::Nulls(0),
-        LogicalType::Utf8 | LogicalType::Unknown(_) => ColumnData::Strings {
-            values: Vec::new(),
-            validity: None,
-        },
+        LogicalType::Utf8 | LogicalType::Unknown(_) => {
+            CompactStringBuilder::with_capacity(0, 0).finish()
+        }
     }
 }
 
@@ -1260,9 +1332,7 @@ enum ColBuilder {
     },
     Strings {
         ti: DuckDbTypeInfo,
-        values: Vec<String>,
-        validity: Vec<bool>,
-        has_null: bool,
+        builder: CompactStringBuilder,
     },
     Nulls(usize),
 }
@@ -1308,9 +1378,7 @@ impl ColBuilder {
             LogicalType::Null => Self::Nulls(0),
             LogicalType::Utf8 | LogicalType::Unknown(_) => Self::Strings {
                 ti,
-                values: Vec::new(),
-                validity: Vec::new(),
-                has_null: false,
+                builder: CompactStringBuilder::with_capacity(512, 8192),
             },
         }
     }
@@ -1439,46 +1507,40 @@ impl ColBuilder {
                 }
             }
 
-            Self::Strings {
-                ti,
-                values,
-                validity,
-                has_null,
-            } => {
-                values.reserve(n);
-                validity.reserve(n);
+            Self::Strings { ti, builder } => {
                 for r in 0..n {
                     let ok = unsafe { row_is_valid(validity_ptr, r) };
                     if !ok || data.is_null() {
-                        *has_null = true;
-                        validity.push(false);
-                        values.push(String::new());
+                        builder.push_null();
                         continue;
                     }
-                    let formatted = match ti.type_id {
+                    match ti.type_id {
                         DUCKDB_TYPE_VARCHAR => {
                             let s = unsafe { &*(data as *const DuckDbStringT).add(r) };
-                            String::from_utf8_lossy(unsafe { s.as_bytes() }).into_owned()
+                            let cow = String::from_utf8_lossy(unsafe { s.as_bytes() });
+                            builder.push_str(&cow);
                         }
                         DUCKDB_TYPE_UUID => {
                             let h = unsafe { *(data as *const DuckDbHugeInt).add(r) };
-                            format_duckdb_uuid(h)
+                            let formatted = format_duckdb_uuid(h);
+                            builder.push_str(&formatted);
                         }
                         DUCKDB_TYPE_TIME => {
                             let us = unsafe { *(data as *const i64).add(r) };
-                            format_duckdb_time_us(us)
+                            let formatted = format_duckdb_time_us(us);
+                            builder.push_str(&formatted);
                         }
                         DUCKDB_TYPE_TIME_NS => {
                             let ns = unsafe { *(data as *const i64).add(r) };
-                            format_duckdb_time_ns(ns)
+                            let formatted = format_duckdb_time_ns(ns);
+                            builder.push_str(&formatted);
                         }
                         _ => {
                             let s = unsafe { &*(data as *const DuckDbStringT).add(r) };
-                            String::from_utf8_lossy(unsafe { s.as_bytes() }).into_owned()
+                            let cow = String::from_utf8_lossy(unsafe { s.as_bytes() });
+                            builder.push_str(&cow);
                         }
-                    };
-                    validity.push(true);
-                    values.push(formatted);
+                    }
                 }
             }
         }
@@ -1538,15 +1600,7 @@ impl ColBuilder {
                 values,
                 validity: has_null.then_some(validity),
             },
-            Self::Strings {
-                values,
-                validity,
-                has_null,
-                ..
-            } => ColumnData::Strings {
-                values,
-                validity: has_null.then_some(validity),
-            },
+            Self::Strings { builder, .. } => builder.finish(),
         }
     }
 }
@@ -1713,7 +1767,7 @@ fn decompress_to_temp_file(path: &Path, comp: CompressionKind) -> QpeekResult<Ow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qpeek_core::{sniff_db_magic, CellRef, DbMagicKind, TimestampEncoding};
+    use qpeek_core::{detect_supported_file, sniff_db_magic, CellRef, DbMagicKind, TimestampEncoding};
 
     #[test]
     fn reads_multi_schema_duckdb_tables_views_rich_types_zero_hold_and_streaming_charts() {

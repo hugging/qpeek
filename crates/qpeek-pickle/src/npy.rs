@@ -9,19 +9,22 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use flate2::read::{DeflateDecoder, GzDecoder};
+use flate2::read::DeflateDecoder;
 use qpeek_core::{
-    detect_supported_file, has_symbol_column_hint, has_time_column_hint,
+    clean_file_stem, detect_supported_file_fast, evict_file_leases, global_cache_record,
+    global_cache_remove, global_cache_touch, has_symbol_column_hint, has_time_column_hint,
     infer_column_timestamp_encoding_f64, infer_column_timestamp_encoding_i64, open_shared_readonly,
-    ChartDataResult, ChartSeriesKind, ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema,
-    CompressionKind, DataSource, DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr,
-    LogicalType, OhlcvBar, QpeekError, QpeekResult, Slice3DSpec, SliceRequest,
-    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    read_decoded_stream_unlocked, ChartDataResult, ChartSeriesKind, ChartSeriesRequest, ColumnData,
+    ColumnRole, ColumnSchema, CompressionKind, DataSource, DatasetAddress, DatasetMeta, FileFormat,
+    FileStamp, KeyValueAttr, LogicalType, OhlcvBar, QpeekError, QpeekResult, Slice3DSpec,
+    SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode,
+    TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
 use crate::numpy::{
-    invalidate_file_range_cache, Endian, FileByteRange, NumpyArrayState, NumpyDtypeState,
-    NumpyScalarKind, NumpyStorage, NumpyStructField, SimpleScalar,
+    invalidate_file_range_cache, invalidate_file_range_cache_prefix, Endian, FileByteRange,
+    NumpyArrayState, NumpyDtypeState, NumpyScalarKind, NumpyStorage, NumpyStructField,
+    SimpleScalar,
 };
 use crate::vm::{PickleVm, VmVal};
 
@@ -746,10 +749,11 @@ struct NpyItem {
 }
 
 impl NpyItem {
-    fn resolve_array(&self) -> QpeekResult<Arc<NumpyArrayState>> {
+    /// Resolves the underlying `NumpyArrayState`, returning `(array, transitioned_from_lazy)`.
+    fn resolve_array(&self) -> QpeekResult<(Arc<NumpyArrayState>, bool)> {
         let mut guard = self.backing.lock().unwrap();
         match &*guard {
-            ArrayBacking::Ready(arr) => return Ok(arr.clone()),
+            ArrayBacking::Ready(arr) => return Ok((arr.clone(), false)),
             ArrayBacking::LazyDeflateZip {
                 path,
                 data_offset,
@@ -761,14 +765,31 @@ impl NpyItem {
                     .map_err(|e| QpeekError::io(path.as_ref(), e))?;
                 let limited = file.take(*compressed_size);
                 let mut dec = DeflateDecoder::new(BufReader::with_capacity(64 * 1024, limited));
-                let mut raw_npy = Vec::with_capacity((*uncompressed_size as usize).min(64 * 1024 * 1024));
-                dec.read_to_end(&mut raw_npy).map_err(|e| {
-                    QpeekError::engine("NumPy", format!("NPZ deflate failed for '{}': {e}", self.display_name))
-                })?;
+                let mut raw_npy =
+                    Vec::with_capacity((*uncompressed_size as usize).min(64 * 1024 * 1024));
+                dec.by_ref()
+                    .take((DEFAULT_MAX_DECOMPRESSED_BYTES as u64) + 1)
+                    .read_to_end(&mut raw_npy)
+                    .map_err(|e| {
+                        QpeekError::engine(
+                            "NumPy",
+                            format!("NPZ deflate failed for '{}': {e}", self.display_name),
+                        )
+                    })?;
+                if raw_npy.len() > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                    return Err(QpeekError::engine(
+                        "NumPy",
+                        format!(
+                            "NPZ entry '{}' exceeds {} MiB in-memory decompression limit",
+                            self.display_name,
+                            DEFAULT_MAX_DECOMPRESSED_BYTES / (1024 * 1024)
+                        ),
+                    ));
+                }
                 // OS file handle dropped immediately!
                 let arr = Arc::new(build_array_from_memory_npy(&self.header, raw_npy)?);
                 *guard = ArrayBacking::Ready(arr.clone());
-                return Ok(arr);
+                return Ok((arr, true));
             }
             ArrayBacking::LazyDeflateMem {
                 archive_bytes,
@@ -776,16 +797,34 @@ impl NpyItem {
                 compressed_size,
                 uncompressed_size,
             } => {
-                let end = data_offset.saturating_add(*compressed_size).min(archive_bytes.len());
+                let end = data_offset
+                    .saturating_add(*compressed_size)
+                    .min(archive_bytes.len());
                 let slice = &archive_bytes[*data_offset..end];
                 let mut dec = DeflateDecoder::new(slice);
                 let mut raw_npy = Vec::with_capacity((*uncompressed_size).min(64 * 1024 * 1024));
-                dec.read_to_end(&mut raw_npy).map_err(|e| {
-                    QpeekError::engine("NumPy", format!("NPZ deflate failed for '{}': {e}", self.display_name))
-                })?;
+                dec.by_ref()
+                    .take((DEFAULT_MAX_DECOMPRESSED_BYTES as u64) + 1)
+                    .read_to_end(&mut raw_npy)
+                    .map_err(|e| {
+                        QpeekError::engine(
+                            "NumPy",
+                            format!("NPZ deflate failed for '{}': {e}", self.display_name),
+                        )
+                    })?;
+                if raw_npy.len() > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                    return Err(QpeekError::engine(
+                        "NumPy",
+                        format!(
+                            "NPZ entry '{}' exceeds {} MiB in-memory decompression limit",
+                            self.display_name,
+                            DEFAULT_MAX_DECOMPRESSED_BYTES / (1024 * 1024)
+                        ),
+                    ));
+                }
                 let arr = Arc::new(build_array_from_memory_npy(&self.header, raw_npy)?);
                 *guard = ArrayBacking::Ready(arr.clone());
-                return Ok(arr);
+                return Ok((arr, true));
             }
         }
     }
@@ -882,10 +921,12 @@ impl NumpyLruCache {
         if doc.stamp != stamp {
             self.entries.remove(path);
             self.order.retain(|p| p != path);
+            global_cache_remove(FileFormat::Numpy, Some(path));
             return None;
         }
         self.order.retain(|p| p != path);
         self.order.push_back(path.to_path_buf());
+        global_cache_touch(FileFormat::Numpy, path);
         Some(doc)
     }
 
@@ -902,11 +943,32 @@ impl NumpyLruCache {
             if let Some(evict) = self.order.pop_front() {
                 if let Some(old) = self.entries.remove(&evict) {
                     total = total.saturating_sub(old.approx_ram_bytes());
+                    global_cache_remove(FileFormat::Numpy, Some(&evict));
                 }
             }
         }
+        global_cache_record(FileFormat::Numpy, &path, incoming);
         self.order.push_back(path.clone());
         self.entries.insert(path, doc);
+    }
+
+    /// Re-enforces the 256 MiB cache cap after a `LazyDeflate*` `.npz` entry decompresses into memory (Bug 15).
+    fn rebalance_after_lazy_growth(&mut self, active_path: &Path) {
+        let mut total: usize = self.entries.values().map(|d| d.approx_ram_bytes()).sum();
+        if let Some(active_doc) = self.entries.get(active_path) {
+            global_cache_record(FileFormat::Numpy, active_path, active_doc.approx_ram_bytes());
+        }
+        while self.order.len() > 1 && total > MAX_CACHED_NUMPY_BYTES {
+            let Some(pos) = self.order.iter().position(|p| p != active_path) else {
+                break;
+            };
+            if let Some(evict) = self.order.remove(pos) {
+                if let Some(old) = self.entries.remove(&evict) {
+                    total = total.saturating_sub(old.approx_ram_bytes());
+                    global_cache_remove(FileFormat::Numpy, Some(&evict));
+                }
+            }
+        }
     }
 
     fn invalidate(&mut self, path: Option<&Path>) {
@@ -914,11 +976,27 @@ impl NumpyLruCache {
             Some(p) => {
                 self.entries.remove(p);
                 self.order.retain(|item| item != p);
+                global_cache_remove(FileFormat::Numpy, Some(p));
             }
             None => {
                 self.entries.clear();
                 self.order.clear();
+                global_cache_remove(FileFormat::Numpy, None);
             }
+        }
+    }
+
+    fn invalidate_prefix(&mut self, dir_prefix: &Path) {
+        let victims: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            self.entries.remove(&v);
+            self.order.retain(|item| item != &v);
+            global_cache_remove(FileFormat::Numpy, Some(&v));
         }
     }
 }
@@ -954,6 +1032,8 @@ impl NumpyEngine {
                 return Ok(cached);
             }
         }
+        evict_file_leases(Some(path));
+        invalidate_file_range_cache(Some(path));
 
         let doc = Arc::new(open_numpy_file_unlocked(path, current_stamp)?);
         if let Ok(mut guard) = self.cache.lock() {
@@ -964,7 +1044,7 @@ impl NumpyEngine {
 }
 
 fn open_numpy_file_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<ParsedNumpyDoc> {
-    let detected = detect_supported_file(path);
+    let detected = detect_supported_file_fast(path);
     let outer_comp = detected.map_or(CompressionKind::None, |d| d.compression);
 
     let is_npz_ext = path
@@ -1140,24 +1220,20 @@ fn open_numpy_file_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<Parsed
     }
 
     // Outer compressed `.npy.gz` / `.npy.zst` / `.npz.gz` / `.npz.zst`
-    let file = open_shared_readonly(path)?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let mut decompressed = Vec::with_capacity((stamp.size_bytes as usize).min(64 * 1024 * 1024));
-    match outer_comp {
+    let (_st, decompressed) = match outer_comp {
         CompressionKind::Gzip => {
-            let mut gz = GzDecoder::new(reader);
-            gz.read_to_end(&mut decompressed)
-                .map_err(|e| QpeekError::engine("NumPy", format!("Gzip decode error: {e}")))?;
+            read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                Ok(flate2::bufread::MultiGzDecoder::new(reader))
+            })?
         }
         CompressionKind::Zstd => {
-            let mut zst = zstd::stream::read::Decoder::new(reader)
-                .map_err(|e| QpeekError::engine("NumPy", format!("Zstd init error: {e}")))?;
-            zst.read_to_end(&mut decompressed)
-                .map_err(|e| QpeekError::engine("NumPy", format!("Zstd decode error: {e}")))?;
+            read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                zstd::stream::read::Decoder::with_buffer(reader)
+                    .map_err(|e| QpeekError::engine("NumPy", format!("Zstd init error: {e}")))
+            })?
         }
         CompressionKind::None => unreachable!(),
-    }
-    // File handle dropped right here!
+    };
 
     let is_zip = is_npz_ext || decompressed.starts_with(&[0x50, 0x4b, 0x03, 0x04]);
     let comp_tag = match outer_comp {
@@ -1234,12 +1310,7 @@ fn open_numpy_file_unlocked(path: &Path, stamp: FileStamp) -> QpeekResult<Parsed
     let header = parse_npy_header_from_reader(&mut cursor)?;
     let total_bytes = decompressed.len() as u64;
     let arr = build_array_from_memory_npy(&header, decompressed)?;
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.trim_end_matches(".npy"))
-        .unwrap_or("array")
-        .to_string();
+    let name = clean_file_stem(path).to_string();
 
     Ok(ParsedNumpyDoc {
         stamp,
@@ -1453,19 +1524,14 @@ fn build_npy_schemas(arr: &NumpyArrayState, layout: &NpyTableLayout) -> Vec<Colu
                     || (idx == 0 && matches!(schema.logical_type, LogicalType::Float64)))
             {
                 let sample = slice_npy_column(arr, layout, idx, 0, sample_n);
-                schema.inferred_timestamp = match sample {
-                    ColumnData::Int64 { values, .. } => {
-                        infer_column_timestamp_encoding_i64(&schema.name, &values)
+                schema.inferred_timestamp = match &sample {
+                    ColumnData::Int64 { .. } | ColumnData::UInt64 { .. } => {
+                        let valid = sample.valid_i64_samples(sample_n);
+                        infer_column_timestamp_encoding_i64(&schema.name, &valid)
                     }
-                    ColumnData::UInt64 { values, .. } => {
-                        let v: Vec<i64> = values
-                            .into_iter()
-                            .filter_map(|u| i64::try_from(u).ok())
-                            .collect();
-                        infer_column_timestamp_encoding_i64(&schema.name, &v)
-                    }
-                    ColumnData::Float64 { values, .. } => {
-                        infer_column_timestamp_encoding_f64(&schema.name, &values)
+                    ColumnData::Float64 { .. } | ColumnData::Float32 { .. } => {
+                        let valid = sample.valid_f64_samples(sample_n);
+                        infer_column_timestamp_encoding_f64(&schema.name, &valid)
                     }
                     _ => None,
                 };
@@ -1738,7 +1804,12 @@ impl DataSource for NumpyEngine {
             ))
         })?;
 
-        let arr = item.resolve_array()?;
+        let (arr, grew) = item.resolve_array()?;
+        if grew {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.rebalance_after_lazy_growth(&address.file_path);
+            }
+        }
         let layout = resolve_npy_layout(&item.header, &item.display_name, address.slice_3d);
         let schemas = build_npy_schemas(&arr, &layout);
         let (row_count, resolved_3d) = match &layout {
@@ -1848,7 +1919,12 @@ impl DataSource for NumpyEngine {
             ))
         })?;
 
-        let arr = item.resolve_array()?;
+        let (arr, grew) = item.resolve_array()?;
+        if grew {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.rebalance_after_lazy_growth(&req.address.file_path);
+            }
+        }
         let layout = resolve_npy_layout(&item.header, &item.display_name, req.address.slice_3d);
         let (total_rows, total_cols) = match &layout {
             NpyTableLayout::Struct { rows } => (
@@ -1928,7 +2004,12 @@ impl DataSource for NumpyEngine {
                 req.address.file_path.display()
             ))
         })?;
-        let arr = item.resolve_array()?;
+        let (arr, grew) = item.resolve_array()?;
+        if grew {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.rebalance_after_lazy_growth(&req.address.file_path);
+            }
+        }
         let layout = resolve_npy_layout(&item.header, &item.display_name, req.address.slice_3d);
         let schemas = build_npy_schemas(&arr, &layout);
         let total_rows = match &layout {
@@ -2070,6 +2151,13 @@ impl DataSource for NumpyEngine {
             guard.invalidate(path);
         }
         invalidate_file_range_cache(path);
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.invalidate_prefix(dir_prefix);
+        }
+        invalidate_file_range_cache_prefix(dir_prefix);
     }
 }
 

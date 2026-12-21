@@ -13,7 +13,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use qpeek_core::{
-    CandleColorScheme, ChartSeriesRequest, CsvDelimiterChoice, CsvDialectOverride,
+    is_network_path, CandleColorScheme, ChartSeriesRequest, CsvDelimiterChoice, CsvDialectOverride,
     CsvEncodingChoice, DatasetAddress, FileFormat, FileStamp, FormatOptions, IoWorkerHandle,
     SqliteCipherChoice, SqliteKeyConfig, TreeNode, TreeNodeKind, WorkerRequest, WorkerResponse,
 };
@@ -24,7 +24,8 @@ use qpeek_sqlite::sqlite_runtime_badge;
 use crate::actions::{
     CloseActiveTab, CloseOverlay, CopySelection, GoToRowOrTime, OpenFiles, OpenFolder, PageDown,
     PageUp, QuickSwitcher, ReloadHot, RowDown, RowUp, ShowAbout, SwitchToChart, SwitchToSchema,
-    SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone, WORKSPACE_CONTEXT,
+    SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone,
+    QUICK_SWITCHER_CONTEXT, TABLE_NAV_CONTEXT, WORKSPACE_CONTEXT,
 };
 use crate::config::{
     AppConfig, TableHeatmapMode, DEFAULT_HEATMAP_INTENSITY, MAX_HEATMAP_INTENSITY,
@@ -32,15 +33,15 @@ use crate::config::{
 };
 use crate::dataset_panel::{make_page_request_callback, DatasetTabPanel, WorkspaceViewTab};
 use crate::file_assoc::{self, AssocStatus, ASSOC_GROUPS};
-use crate::table_view::TableHeatmapConfig;
 use crate::hybrid_tree::{
-    find_node, flatten_tree, openable_address_for_node, set_directory_children, set_file_children,
-    upsert_root_path, FlatTreeRow,
+    contains_file_path, find_node, flatten_tree, openable_address_for_node, set_directory_children,
+    set_file_children, set_group_children, upsert_root_path, FlatTreeRow,
 };
 use crate::quick_nav::{
     collect_searchable_items, filter_quick_items, find_primary_time_column, parse_jump_query,
     JumpTarget, QuickSearchItem,
 };
+use crate::table_view::{TableHeatmapConfig, TsvExportPlan, PAGE_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveOverlay {
@@ -131,6 +132,9 @@ pub struct QpeekWorkspaceView {
     // FileStamp tracking for external modification alerts & F5 lock-free hot reload
     tracked_stamps: HashMap<PathBuf, FileStamp>,
     modified_files: HashSet<PathBuf>,
+    stamp_poll_tick: u64,
+    window_active: bool,
+    last_viewport_size: (f32, f32),
 
     // Toolbar & formatting state
     active_tab: WorkspaceViewTab,
@@ -206,17 +210,24 @@ impl QpeekWorkspaceView {
             }
         });
 
-        // 2. Lock-free FileStamp monitor (pure stat every 1.5s, 0 held handles)
+        // 2. Smart Lock-free FileStamp monitor (pauses when window is inactive for 0.0% idle CPU,
+        //    polls local files every 1.5s and network/SMB files every ~9s).
         let poll_exec = cx.background_executor().clone();
         let stamp_task = cx.spawn(async move |view, cx| loop {
             poll_exec.timer(Duration::from_millis(1500)).await;
             let alive = view.update(cx, |this, _cx| {
-                if !this.tracked_stamps.is_empty() {
-                    let tracked: Vec<(PathBuf, FileStamp)> = this
-                        .tracked_stamps
-                        .iter()
-                        .map(|(p, s)| (p.clone(), *s))
-                        .collect();
+                if !this.window_active || this.tracked_stamps.is_empty() {
+                    return;
+                }
+                this.stamp_poll_tick = this.stamp_poll_tick.wrapping_add(1);
+                let check_smb = this.stamp_poll_tick % 6 == 0;
+                let tracked: Vec<(PathBuf, FileStamp)> = this
+                    .tracked_stamps
+                    .iter()
+                    .filter(|(p, _)| check_smb || !is_network_path(p))
+                    .map(|(p, s)| (p.clone(), *s))
+                    .collect();
+                if !tracked.is_empty() {
                     let req_id = this.worker.allocate_request_id();
                     let _ = this.worker.send(WorkerRequest::CheckFileStamps {
                         request_id: req_id,
@@ -276,6 +287,7 @@ impl QpeekWorkspaceView {
         let heatmap_mode = config.heatmap_mode;
         let heatmap_intensity = config.heatmap_intensity;
         let dark_mode = config.dark_mode;
+        let initial_viewport = (config.window_width, config.window_height);
 
         let mut this = Self {
             worker,
@@ -294,6 +306,9 @@ impl QpeekWorkspaceView {
             active_key: None,
             tracked_stamps: HashMap::new(),
             modified_files: HashSet::new(),
+            stamp_poll_tick: 0,
+            window_active: true,
+            last_viewport_size: initial_viewport,
             active_tab: WorkspaceViewTab::Table,
             format_opts,
             candle_scheme,
@@ -354,13 +369,13 @@ impl QpeekWorkspaceView {
             next.encoding.short_label(),
             next.delimiter.short_label(),
         );
-        self.dispatch_load_meta(updated_addr);
+        self.dispatch_fast_open_for_panel(&panel, updated_addr, None, cx);
         cx.notify();
     }
 
     /// Unified entry point for CLI arguments, native file/folder dialogs, and drag-and-drop.
     pub fn ingest_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut first_openable: Option<DatasetAddress> = None;
+        let mut first_openable: Option<(DatasetAddress, u64)> = None;
 
         for path in paths {
             let Some(node_id) = upsert_root_path(&mut self.tree_roots, path.clone()) else {
@@ -368,32 +383,41 @@ impl QpeekWorkspaceView {
                 continue;
             };
 
+            let is_dir_node = find_node(&self.tree_roots, &node_id)
+                .is_some_and(|n| matches!(n.kind, TreeNodeKind::Directory { .. }));
+
             self.expanded_ids.insert(node_id.clone());
             self.loading_ids.insert(node_id.clone());
 
             let req_id = self.worker.allocate_request_id();
-            if path.is_dir() {
+            if is_dir_node {
                 let _ = self.worker.send(WorkerRequest::ScanDirectory {
                     request_id: req_id,
                     dir: path.clone(),
                 });
                 self.status_message = format!("Scanning workspace '{}'...", path.display());
-            } else if path.is_file() {
-                let _ = self.worker.send(WorkerRequest::InspectFile {
-                    request_id: req_id,
-                    path: path.clone(),
-                });
-                if first_openable.is_none() {
-                    if let Some(node) = find_node(&self.tree_roots, &node_id) {
-                        first_openable = openable_address_for_node(&node.kind);
-                    }
+            } else {
+                let open_addr = if first_openable.is_none() {
+                    find_node(&self.tree_roots, &node_id)
+                        .and_then(|node| openable_address_for_node(&node.kind))
+                } else {
+                    None
+                };
+                if let Some(addr) = open_addr {
+                    // Combine tree inspection + metadata + first 512 rows into ONE single worker pass!
+                    first_openable = Some((addr, req_id));
+                } else {
+                    let _ = self.worker.send(WorkerRequest::InspectFile {
+                        request_id: req_id,
+                        path: path.clone(),
+                    });
                 }
                 self.status_message = format!("Inspecting '{}'...", path.display());
             }
         }
 
-        if let Some(addr) = first_openable {
-            self.open_dataset_tab(addr, true, window, cx);
+        if let Some((addr, tree_req_id)) = first_openable {
+            self.open_dataset_tab_inner(addr, true, Some(tree_req_id), window, cx);
         }
         cx.notify();
     }
@@ -455,6 +479,13 @@ impl QpeekWorkspaceView {
                         path: path.clone(),
                     });
                 }
+                TreeNodeKind::Group { address, .. } => {
+                    let _ = self.worker.send(WorkerRequest::InspectGroup {
+                        request_id: req_id,
+                        node_id: row.id.clone(),
+                        address: address.clone(),
+                    });
+                }
                 _ => {
                     self.loading_ids.remove(&row.id);
                 }
@@ -496,10 +527,27 @@ impl QpeekWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_dataset_tab_inner(address, is_preview, None, window, cx);
+    }
+
+    fn open_dataset_tab_inner(
+        &mut self,
+        address: DatasetAddress,
+        is_preview: bool,
+        tree_request_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = TabKey::from(&address);
 
         // 1. Already open in an existing tab?
         if let Some(existing) = self.panels_by_key.get(&key).cloned() {
+            if let Some(tid) = tree_request_id {
+                let _ = self.worker.send(WorkerRequest::InspectFile {
+                    request_id: tid,
+                    path: address.file_path.clone(),
+                });
+            }
             if !is_preview {
                 existing.update(cx, |panel, cx| panel.pin(cx));
                 if self
@@ -537,7 +585,7 @@ impl QpeekWorkspaceView {
                     }
                     self.active_key = Some(key);
                     self.active_tab = prev.read(cx).active_view();
-                    self.dispatch_load_meta(address);
+                    self.dispatch_fast_open_for_panel(&prev, address, tree_request_id, cx);
                     cx.notify();
                     return;
                 } else {
@@ -553,6 +601,12 @@ impl QpeekWorkspaceView {
             let _ = worker_for_page.send(WorkerRequest::LoadTableSlice { request_id: req_id, slice });
         });
 
+        let worker_for_vp = self.worker.clone();
+        let on_viewport_changed: crate::table_view::ViewportChangedCallback =
+            Rc::new(move |addr, start, end| {
+                worker_for_vp.update_active_viewport(addr, start, end);
+            });
+
         let worker_for_chart = self.worker.clone();
         let on_request_chart = Rc::new(move |chart: ChartSeriesRequest| {
             let req_id = worker_for_chart.allocate_request_id();
@@ -563,12 +617,19 @@ impl QpeekWorkspaceView {
         });
 
         let worker_for_3d = self.worker.clone();
-        let on_slice_3d_changed = Rc::new(move |next_addr: DatasetAddress| {
-            let req_id = worker_for_3d.allocate_request_id();
-            let _ = worker_for_3d.send(WorkerRequest::LoadDatasetMeta {
-                request_id: req_id,
+        let on_slice_3d_changed = Rc::new(move |next_addr: DatasetAddress| -> u64 {
+            let meta_req_id = worker_for_3d.allocate_request_id();
+            let slice_req_id = worker_for_3d.allocate_request_id();
+            worker_for_3d.update_active_viewport(&next_addr, 0, PAGE_SIZE);
+            let _ = worker_for_3d.send(WorkerRequest::OpenDatasetFast {
+                meta_request_id: meta_req_id,
+                slice_request_id: slice_req_id,
+                tree_request_id: None,
                 address: next_addr,
+                initial_rows: PAGE_SIZE,
+                initial_cols: None,
             });
+            meta_req_id
         });
 
         let format_opts = self.format_opts;
@@ -582,6 +643,7 @@ impl QpeekWorkspaceView {
                 candle_scheme,
                 heatmap,
                 on_request_page,
+                on_viewport_changed,
                 on_request_chart,
                 on_slice_3d_changed,
                 window,
@@ -593,15 +655,50 @@ impl QpeekWorkspaceView {
             self.preview_panel = Some(panel.clone());
         }
         self.tab_order.push(key.clone());
-        self.panels_by_key.insert(key.clone(), panel);
+        self.panels_by_key.insert(key.clone(), panel.clone());
         self.active_key = Some(key);
         self.active_tab = WorkspaceViewTab::Table;
-        self.dispatch_load_meta(address);
+        self.dispatch_fast_open_for_panel(&panel, address, tree_request_id, cx);
         cx.notify();
     }
 
-    fn dispatch_load_meta(&self, address: DatasetAddress) {
+    /// Dispatches a single-pass `OpenDatasetFast` request (optional tree + metadata + initial 512 rows)
+    /// and pre-marks page 0 as in-flight so `apply_meta` doesn't send a redundant second slice request!
+    fn dispatch_fast_open_for_panel(
+        &self,
+        panel: &Entity<DatasetTabPanel>,
+        address: DatasetAddress,
+        tree_request_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let meta_req_id = self.worker.allocate_request_id();
+        let slice_req_id = self.worker.allocate_request_id();
+        panel.update(cx, |p, cx| {
+            p.set_expected_meta_req_id(meta_req_id);
+            p.mark_initial_page_in_flight(cx);
+        });
+        self.worker
+            .update_active_viewport(&address, 0, PAGE_SIZE);
+        let _ = self.worker.send(WorkerRequest::OpenDatasetFast {
+            meta_request_id: meta_req_id,
+            slice_request_id: slice_req_id,
+            tree_request_id,
+            address,
+            initial_rows: PAGE_SIZE,
+            initial_cols: None,
+        });
+    }
+
+    fn dispatch_load_meta_for_panel(
+        &self,
+        panel: &Entity<DatasetTabPanel>,
+        address: DatasetAddress,
+        cx: &mut Context<Self>,
+    ) {
         let req_id = self.worker.allocate_request_id();
+        panel.update(cx, |p, _cx| {
+            p.set_expected_meta_req_id(req_id);
+        });
         let _ = self.worker.send(WorkerRequest::LoadDatasetMeta {
             request_id: req_id,
             address,
@@ -638,17 +735,43 @@ impl QpeekWorkspaceView {
                 self.loading_ids.remove(&file_id);
                 match result {
                     Ok((stamp, children)) => {
-                        self.tracked_stamps.insert(path.clone(), stamp);
-                        self.modified_files.remove(&path);
-                        let count = children.len();
-                        set_file_children(&mut self.tree_roots, &path, children);
-                        self.status_message = format!(
-                            "Inspected '{}' ({count} node(s), handle released)",
-                            path.display()
-                        );
+                        let still_relevant = contains_file_path(&self.tree_roots, &path)
+                            || self.panels_by_key.keys().any(|k| k.file_path == path);
+                        if still_relevant {
+                            self.tracked_stamps.insert(path.clone(), stamp);
+                            self.modified_files.remove(&path);
+                            let count = children.len();
+                            set_file_children(&mut self.tree_roots, &path, children);
+                            self.status_message = format!(
+                                "Inspected '{}' ({count} node(s), handle released)",
+                                path.display()
+                            );
+                        }
                     }
                     Err(err) => {
                         self.status_message = format!("Inspect error: {err}");
+                    }
+                }
+            }
+
+            WorkerResponse::GroupInspected {
+                node_id,
+                address,
+                result,
+                ..
+            } => {
+                self.loading_ids.remove(&node_id);
+                match result {
+                    Ok(children) => {
+                        let count = children.len();
+                        set_group_children(&mut self.tree_roots, &node_id, children);
+                        self.status_message = format!(
+                            "Expanded '{}' ({count} child node(s), 0 handles held)",
+                            address.internal_path
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Group expand error: {err}");
                     }
                 }
             }
@@ -711,7 +834,7 @@ impl QpeekWorkspaceView {
                             for panel in matching_panels {
                                 let addr = panel.read(cx).address().clone();
                                 panel.update(cx, |p, cx| p.prepare_hot_reload(cx));
-                                self.dispatch_load_meta(addr);
+                                self.dispatch_load_meta_for_panel(&panel, addr, cx);
                             }
                         }
 
@@ -732,15 +855,26 @@ impl QpeekWorkspaceView {
             }
 
             WorkerResponse::DatasetMetaLoaded {
-                address, result, ..
+                request_id,
+                address,
+                result,
             } => {
                 let key = TabKey::from(&address);
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    // Ignore stale out-of-order metadata responses (including rapid 3D slice steps)
+                    if !panel.read(cx).accepts_meta_req_id(request_id) {
+                        return;
+                    }
                     match result {
                         Ok(meta) => {
-                            self.tracked_stamps
-                                .insert(address.file_path.clone(), meta.file_stamp);
-                            self.modified_files.remove(&address.file_path);
+                            let still_relevant =
+                                contains_file_path(&self.tree_roots, &address.file_path)
+                                    || self.panels_by_key.contains_key(&key);
+                            if still_relevant {
+                                self.tracked_stamps
+                                    .insert(address.file_path.clone(), meta.file_stamp);
+                                self.modified_files.remove(&address.file_path);
+                            }
                             self.status_message = format!(
                                 "Loaded '{}' · {} rows × {} cols (0 handles held)",
                                 address.display_title(),
@@ -757,8 +891,39 @@ impl QpeekWorkspaceView {
                 }
             }
 
+            WorkerResponse::DatasetRowCountUpdated {
+                address,
+                total_rows,
+                file_stamp,
+                storage_summary,
+            } => {
+                let key = TabKey::from(&address);
+                if contains_file_path(&self.tree_roots, &address.file_path)
+                    || self.panels_by_key.contains_key(&key)
+                {
+                    self.tracked_stamps
+                        .insert(address.file_path.clone(), file_stamp);
+                }
+                if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    if panel.read(cx).address().csv_override != address.csv_override {
+                        return;
+                    }
+                    panel.update(cx, |p, cx| {
+                        p.update_total_rows(total_rows, file_stamp, storage_summary, cx);
+                    });
+                    self.status_message = format!(
+                        "Indexed '{}' · exact {} rows (0 handles held)",
+                        address.display_title(),
+                        total_rows
+                    );
+                }
+            }
+
             WorkerResponse::TableSliceLoaded {
-                address, result, ..
+                address,
+                row_offset,
+                result,
+                ..
             } => {
                 let key = TabKey::from(&address);
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
@@ -769,11 +934,36 @@ impl QpeekWorkspaceView {
                             panel.update(cx, |p, cx| p.ingest_slice(slice, cx));
                         }
                         Err(err) => {
+                            // Bug 7 fix: clear `in_flight` on slice error so cells never deadlock on "···"
+                            panel.update(cx, |p, cx| p.clear_slice_in_flight(row_offset, cx));
                             self.status_message = format!("Slice read error: {err}");
                         }
                     }
                 }
             }
+
+            WorkerResponse::TableSliceSkipped {
+                address,
+                row_offset,
+                ..
+            } => {
+                let key = TabKey::from(&address);
+                if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    panel.update(cx, |p, cx| p.clear_slice_in_flight(row_offset, cx));
+                }
+            }
+
+            WorkerResponse::TableRangeTsvCopied {
+                rows, cols, result, ..
+            } => match result {
+                Ok(tsv) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                    self.status_message = format!("Copied {rows} × {cols} cells as TSV");
+                }
+                Err(err) => {
+                    self.status_message = format!("TSV copy error: {err}");
+                }
+            },
 
             WorkerResponse::FileStampsChecked { changed_files, .. } => {
                 if !changed_files.is_empty() {
@@ -793,13 +983,13 @@ impl QpeekWorkspaceView {
             }
 
             WorkerResponse::CacheInvalidated { .. } => {
-                // Re-fetch active dataset & any modified files cleanly
+                // Re-fetch active dataset & any modified files cleanly while preserving scroll viewport!
                 let panels: Vec<Entity<DatasetTabPanel>> =
                     self.panels_by_key.values().cloned().collect();
                 for panel in panels {
                     let addr = panel.read(cx).address().clone();
                     panel.update(cx, |p, cx| p.prepare_hot_reload(cx));
-                    self.dispatch_load_meta(addr);
+                    self.dispatch_load_meta_for_panel(&panel, addr, cx);
                 }
                 let reload_files: Vec<PathBuf> = self.modified_files.drain().collect();
                 for path in reload_files {
@@ -809,7 +999,7 @@ impl QpeekWorkspaceView {
                         path,
                     });
                 }
-                self.status_message = "Hot reload triggered · 0 handles held".to_string();
+                self.status_message = "Hot reload completed · 0 handles held".to_string();
             }
 
             WorkerResponse::ChartSeriesLoaded {
@@ -897,6 +1087,10 @@ impl QpeekWorkspaceView {
         self.config.candle_scheme = self.candle_scheme;
         self.config.heatmap_mode = self.heatmap_mode;
         self.config.heatmap_intensity = self.heatmap_intensity;
+        if self.last_viewport_size.0 >= 400.0 && self.last_viewport_size.1 >= 300.0 {
+            self.config.window_width = self.last_viewport_size.0;
+            self.config.window_height = self.last_viewport_size.1;
+        }
         let _ = self.config.save_to(&self.config_path);
     }
 
@@ -935,6 +1129,7 @@ impl QpeekWorkspaceView {
             .keys()
             .any(|k| k.file_path == file_path);
         if !still_open {
+            self.worker.clear_active_viewport(file_path);
             let req_id = self.worker.allocate_request_id();
             let _ = self.worker.send(WorkerRequest::EvictCache {
                 request_id: req_id,
@@ -1034,10 +1229,18 @@ impl QpeekWorkspaceView {
                 }
             });
             let req_id = self.worker.allocate_request_id();
-            let _ = self.worker.send(WorkerRequest::EvictCache {
-                request_id: req_id,
-                path: if is_dir { None } else { Some(path) },
-            });
+            if is_dir {
+                let _ = self.worker.send(WorkerRequest::EvictCachePrefix {
+                    request_id: req_id,
+                    dir_prefix: path,
+                });
+            } else {
+                self.worker.clear_active_viewport(&path);
+                let _ = self.worker.send(WorkerRequest::EvictCache {
+                    request_id: req_id,
+                    path: Some(path),
+                });
+            }
         }
         self.status_message = format!("Closed '{}' · 0 handles held", removed.name);
         cx.notify();
@@ -1371,8 +1574,10 @@ impl QpeekWorkspaceView {
     }
 
     fn trigger_hot_reload(&mut self, cx: &mut Context<Self>) {
+        // Bug 1 fix: send `InvalidateCache` (not `EvictCache`) so the worker emits `CacheInvalidated`
+        // and reloads all open dataset panels + modified files cleanly!
         let req_id = self.worker.allocate_request_id();
-        let _ = self.worker.send(WorkerRequest::EvictCache {
+        let _ = self.worker.send(WorkerRequest::InvalidateCache {
             request_id: req_id,
             path: None,
         });
@@ -1382,11 +1587,41 @@ impl QpeekWorkspaceView {
 
     fn trigger_copy_tsv(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.active_panel() {
-            if let Some((tsv, msg)) = panel.read(cx).export_selection_tsv(cx) {
-                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
-                self.status_message = msg;
-                cx.notify();
-                return;
+            match panel.read(cx).plan_selection_tsv(cx) {
+                Some(TsvExportPlan::Immediate { tsv, status }) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                    self.status_message = status;
+                    cx.notify();
+                    return;
+                }
+                Some(TsvExportPlan::AsyncWorker {
+                    address,
+                    row_start,
+                    row_end,
+                    col_indices,
+                    schemas,
+                    include_headers,
+                    format_opts,
+                    rows,
+                    cols,
+                }) => {
+                    let req_id = self.worker.allocate_request_id();
+                    let _ = self.worker.send(WorkerRequest::CopyTableRangeTsv {
+                        request_id: req_id,
+                        address,
+                        row_start,
+                        row_end,
+                        col_indices,
+                        schemas,
+                        include_headers,
+                        format_opts,
+                    });
+                    self.status_message =
+                        format!("Reading {rows} × {cols} cells for lossless TSV copy...");
+                    cx.notify();
+                    return;
+                }
+                None => {}
             }
         }
         self.status_message = "Select a cell, row, or Shift+Click range before pressing Ctrl+C"
@@ -3797,15 +4032,51 @@ impl Focusable for QpeekWorkspaceView {
 }
 
 impl Render for QpeekWorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Track window size & activation state for config persistence and 0.0%-CPU background polling
+        let vp = window.viewport_size();
+        let cur_w = f32::from(vp.width);
+        let cur_h = f32::from(vp.height);
+        if (cur_w - self.last_viewport_size.0).abs() > 2.0
+            || (cur_h - self.last_viewport_size.1).abs() > 2.0
+        {
+            self.last_viewport_size = (cur_w, cur_h);
+        }
+        let is_active = window.is_window_active();
+        if is_active && !self.window_active && !self.tracked_stamps.is_empty() {
+            // Window just regained focus -> run an immediate FileStamp check!
+            let tracked: Vec<(PathBuf, FileStamp)> = self
+                .tracked_stamps
+                .iter()
+                .map(|(p, s)| (p.clone(), *s))
+                .collect();
+            let req_id = self.worker.allocate_request_id();
+            let _ = self.worker.send(WorkerRequest::CheckFileStamps {
+                request_id: req_id,
+                tracked,
+            });
+        }
+        self.window_active = is_active;
+
+        let table_nav_active =
+            self.active_overlay == ActiveOverlay::None && self.active_tab == WorkspaceViewTab::Table;
+        let quick_switcher_active = self.active_overlay == ActiveOverlay::QuickSwitcher;
+
         let theme = cx.theme();
         let bg = theme.background;
         let fg = theme.foreground;
 
         div()
-            .id("qpeek-workspace-root")
             .key_context(WORKSPACE_CONTEXT)
-            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(
+                div()
+                    .id("qpeek-workspace-root")
+                    .when(table_nav_active, |el| el.key_context(TABLE_NAV_CONTEXT))
+                    .when(quick_switcher_active, |el| {
+                        el.key_context(QUICK_SWITCHER_CONTEXT)
+                    })
+                    .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
             .relative()
@@ -3913,7 +4184,8 @@ impl Render for QpeekWorkspaceView {
             .child(self.render_status_bar(cx))
             .children(self.render_options_menu(cx))
             .children(self.render_help_menu(cx))
-            .children(self.render_csv_menu(cx))
-            .children(self.render_overlay(cx))
+                    .children(self.render_csv_menu(cx))
+                    .children(self.render_overlay(cx)),
+            )
     }
 }

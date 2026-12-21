@@ -9,7 +9,8 @@ use arrow_ipc::reader::{FileReader as IpcFileReader, StreamReader as IpcStreamRe
 use qpeek_core::{
     decode_bytes_utf8_or_gbk, format_f64_value, has_symbol_column_hint, has_time_column_hint,
     infer_column_timestamp_encoding_f64, infer_column_timestamp_encoding_i64, ColumnData,
-    ColumnRole, ColumnSchema, KeyValueAttr, LogicalType, Slice3DSpec, TimestampEncoding,
+    ColumnRole, ColumnSchema, CompactStringBuilder, KeyValueAttr, LogicalType, Slice3DSpec,
+    TimestampEncoding, ValidityBitmap,
 };
 
 use crate::numpy::{NumpyArrayState, NumpyScalarKind, NumpyStorage};
@@ -106,9 +107,7 @@ impl BackingColumn {
             Self::Categorical { codes, categories } => {
                 let code_col = codes.slice_1d(row_offset, row_limit);
                 let count = code_col.len();
-                let mut values = Vec::with_capacity(count);
-                let mut validity = vec![true; count];
-                let mut any_null = false;
+                let mut builder = CompactStringBuilder::with_capacity(count, count * 12);
 
                 for i in 0..count {
                     let code_opt = match code_col.cell_at(i) {
@@ -118,19 +117,14 @@ impl BackingColumn {
                     };
                     match code_opt {
                         Some(c) if c >= 0 && (c as usize) < categories.len() => {
-                            values.push(categories[c as usize].clone());
+                            builder.push_str(&categories[c as usize]);
                         }
                         _ => {
-                            any_null = true;
-                            validity[i] = false;
-                            values.push(String::new());
+                            builder.push_null();
                         }
                     }
                 }
-                ColumnData::Strings {
-                    values,
-                    validity: any_null.then_some(validity),
-                }
+                builder.finish()
             }
             Self::Materialized(col) => slice_column_data(col, row_offset, row_limit),
         }
@@ -142,8 +136,19 @@ fn apply_null_mask(col: &mut ColumnData, mask_true_means_null: &[bool]) {
         return;
     }
     let new_validity: Vec<bool> = mask_true_means_null.iter().map(|&is_null| !is_null).collect();
+    if let ColumnData::CompactStrings { len, validity, .. } = col {
+        let merged: Vec<bool> = (0..*len)
+            .map(|i| {
+                let prev = validity.as_ref().map_or(true, |bm| bm.is_valid(i));
+                let nv = new_validity.get(i).copied().unwrap_or(true);
+                prev && nv
+            })
+            .collect();
+        *validity = Some(ValidityBitmap::from_bools(&merged));
+        return;
+    }
     let slot = match col {
-        ColumnData::Nulls(_) => return,
+        ColumnData::Nulls(_) | ColumnData::CompactStrings { .. } => return,
         ColumnData::Bool { validity, .. }
         | ColumnData::Int64 { validity, .. }
         | ColumnData::UInt64 { validity, .. }
@@ -196,6 +201,17 @@ fn slice_column_data(col: &ColumnData, offset: usize, limit: usize) -> ColumnDat
             values: values[offset..end].to_vec(),
             validity: slice_val(validity),
         },
+        ColumnData::CompactStrings {
+            data,
+            offsets,
+            validity,
+            ..
+        } => ColumnData::CompactStrings {
+            len: end - offset,
+            data: data.clone(),
+            offsets: Arc::from(&offsets[offset..=end]),
+            validity: validity.as_ref().map(|bm| bm.slice(offset, end)),
+        },
         ColumnData::Bytes { values, validity } => ColumnData::Bytes {
             values: values[offset..end].to_vec(),
             validity: slice_val(validity),
@@ -232,17 +248,14 @@ impl PickleTable {
                 ) || has_time_column_hint(&schema.name))
             {
                 let sample = backing.slice(0, self.row_count.min(32));
-                schema.inferred_timestamp = match sample {
-                    ColumnData::Int64 { values, .. } => {
-                        infer_column_timestamp_encoding_i64(&schema.name, &values)
+                schema.inferred_timestamp = match &sample {
+                    ColumnData::Int64 { .. } | ColumnData::UInt64 { .. } => {
+                        let valid = sample.valid_i64_samples(32);
+                        infer_column_timestamp_encoding_i64(&schema.name, &valid)
                     }
-                    ColumnData::UInt64 { values, .. } => {
-                        let v: Vec<i64> =
-                            values.into_iter().filter_map(|u| i64::try_from(u).ok()).collect();
-                        infer_column_timestamp_encoding_i64(&schema.name, &v)
-                    }
-                    ColumnData::Float64 { values, .. } => {
-                        infer_column_timestamp_encoding_f64(&schema.name, &values)
+                    ColumnData::Float64 { .. } | ColumnData::Float32 { .. } => {
+                        let valid = sample.valid_f64_samples(32);
+                        infer_column_timestamp_encoding_f64(&schema.name, &valid)
                     }
                     _ => None,
                 };
@@ -311,6 +324,18 @@ fn column_data_approx_ram_bytes(col: &Arc<ColumnData>, seen_arcs: &mut HashSet<u
         ColumnData::Strings { values, validity } => {
             values.iter().map(|s| 24 + s.len()).sum::<usize>()
                 + validity.as_ref().map_or(0, Vec::len)
+        }
+        ColumnData::CompactStrings {
+            data,
+            offsets,
+            validity,
+            ..
+        } => {
+            data.len()
+                + offsets.len() * std::mem::size_of::<u32>()
+                + validity
+                    .as_ref()
+                    .map_or(0, ValidityBitmap::approx_heap_bytes)
         }
         ColumnData::Bytes { values, validity } => {
             values.iter().map(|b| 24 + b.len()).sum::<usize>()
@@ -1601,10 +1626,29 @@ fn resolve_index_by_class_and_state(
     let mut col = resolve_1d_column(&data_val, &col_name, ctx)?;
 
     // If `DatetimeIndex` carries explicit `tz` or was raw int64 nanos in Pandas 1.x
-    if cls_name.contains("DatetimeIndex") && col.explicit_ts.is_none() {
-        col.explicit_ts = Some(TimestampEncoding::EpochNanos);
+    if cls_name.contains("DatetimeIndex") {
         let tz_str = state.dict_get_str("tz").and_then(|v| describe_tz(&v));
-        col.logical_type = LogicalType::TimestampNs { tz: tz_str };
+        if tz_str.is_some() {
+            col.explicit_ts = Some(match col.explicit_ts {
+                Some(TimestampEncoding::CivilSec | TimestampEncoding::EpochSec) => {
+                    TimestampEncoding::EpochSec
+                }
+                Some(TimestampEncoding::CivilMillis | TimestampEncoding::EpochMillis) => {
+                    TimestampEncoding::EpochMillis
+                }
+                Some(TimestampEncoding::CivilMicros | TimestampEncoding::EpochMicros) => {
+                    TimestampEncoding::EpochMicros
+                }
+                _ => TimestampEncoding::EpochNanos,
+            });
+        } else if col.explicit_ts.is_none() {
+            col.explicit_ts = Some(TimestampEncoding::CivilNanos);
+        }
+        if tz_str.is_some()
+            || !matches!(col.logical_type, LogicalType::TimestampNs { tz: Some(_) })
+        {
+            col.logical_type = LogicalType::TimestampNs { tz: tz_str };
+        }
     }
 
     let len = col.len;
@@ -1826,7 +1870,7 @@ fn resolve_1d_extension_or_array_obj(
         let mut tz_opt = None;
         if cls.contains("DatetimeArray") {
             let (enc, tz) =
-                extract_datetime_tz_and_reso(obj).unwrap_or((TimestampEncoding::EpochNanos, None));
+                extract_datetime_tz_and_reso(obj).unwrap_or((TimestampEncoding::CivilNanos, None));
             arr.dtype.kind = NumpyScalarKind::Datetime64(enc);
             tz_opt = tz;
         } else {
@@ -2057,13 +2101,17 @@ fn extract_datetime_tz_and_reso(obj: &PyObjectInstance) -> Option<(TimestampEnco
                 })
                 .or_else(|| dt_obj.args.get(1).cloned());
 
-            let enc = match unit_str.as_ref().and_then(VmVal::as_str) {
-                Some("s") => TimestampEncoding::EpochSec,
-                Some("ms") => TimestampEncoding::EpochMillis,
-                Some("us") => TimestampEncoding::EpochMicros,
-                _ => TimestampEncoding::EpochNanos,
-            };
             let tz = tz_val.and_then(|v| describe_tz(&v));
+            let enc = match (tz.is_some(), unit_str.as_ref().and_then(VmVal::as_str)) {
+                (true, Some("s")) => TimestampEncoding::EpochSec,
+                (true, Some("ms")) => TimestampEncoding::EpochMillis,
+                (true, Some("us")) => TimestampEncoding::EpochMicros,
+                (true, _) => TimestampEncoding::EpochNanos,
+                (false, Some("s")) => TimestampEncoding::CivilSec,
+                (false, Some("ms")) => TimestampEncoding::CivilMillis,
+                (false, Some("us")) => TimestampEncoding::CivilMicros,
+                (false, _) => TimestampEncoding::CivilNanos,
+            };
             Some((enc, tz))
         }
         _ => None,

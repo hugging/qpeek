@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -186,10 +189,10 @@ impl FileStamp {
     }
 }
 
-/// Inspects file name extensions (and magic headers for ambiguous `.db` files) to determine if `qpeek` supports the file.
-/// Supports `.csv / .tsv / .txt / .json / .jsonl / .ndjson / .parquet / .parq / .pq / .arrow / .arrows / .feather / .ipc / .ftr / .pkl / .pickle / .pk / .npy / .npz / .sqlite / .sqlite3 / .db3 / .s3db / .sl3 / .sqlitedb / .db / .h5 / .hdf5 / .dsb / .dmb`
-/// and their `.gz / .zst` variants.
-pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
+/// Pure string-based file format detection with **zero disk/SMB I/O** (never opens `.db` files).
+/// Ambiguous `.db` files default to `FileFormat::Sqlite` (badge `"DB"`) and are routed to
+/// `DuckDbEngine` lazily on the background worker thread when actually opened.
+pub fn detect_supported_file_fast(path: &Path) -> Option<DetectedFileKind> {
     let file_name = path.file_name()?.to_str()?;
     let lower = file_name.to_ascii_lowercase();
 
@@ -209,17 +212,8 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
         "arrow" | "arrows" | "feather" | "ipc" | "ftr" => FileFormat::Arrow,
         "pkl" | "pickle" | "pk" => FileFormat::Pickle,
         "npy" | "npz" => FileFormat::Numpy,
-        "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" => FileFormat::Sqlite,
+        "sqlite" | "sqlite3" | "db3" | "s3db" | "sl3" | "sqlitedb" | "db" => FileFormat::Sqlite,
         "duckdb" | "ddb" => FileFormat::DuckDb,
-        "db" => {
-            if compression == CompressionKind::None
-                && sniff_db_magic(path) == Some(DbMagicKind::DuckDb)
-            {
-                FileFormat::DuckDb
-            } else {
-                FileFormat::Sqlite
-            }
-        }
         "h5" | "hdf5" => FileFormat::Hdf5,
         "dsb" | "dmb" => FileFormat::Dsb,
         _ => return None,
@@ -229,6 +223,43 @@ pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
         format,
         compression,
     })
+}
+
+/// Extracts a clean display stem from `path`, stripping both outer `.gz`/`.zst` and the data extension
+/// (e.g. `"bars.parquet.zst"` -> `"bars"`, `"quotes.ipc.gz"` -> `"quotes"`).
+pub fn clean_file_stem(path: &Path) -> &str {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return "dataset";
+    };
+    let bytes = name.as_bytes();
+    let without_comp = if bytes.len() > 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".gz") {
+        &name[..bytes.len() - 3]
+    } else if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".zst") {
+        &name[..bytes.len() - 4]
+    } else {
+        name
+    };
+    match without_comp.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => without_comp,
+    }
+}
+
+/// Inspects file name extensions (and magic headers for ambiguous `.db` files) to determine if `qpeek` supports the file.
+/// Supports `.csv / .tsv / .txt / .json / .jsonl / .ndjson / .parquet / .parq / .pq / .arrow / .arrows / .feather / .ipc / .ftr / .pkl / .pickle / .pk / .npy / .npz / .sqlite / .sqlite3 / .db3 / .s3db / .sl3 / .sqlitedb / .db / .h5 / .hdf5 / .dsb / .dmb`
+/// and their `.gz / .zst` variants.
+pub fn detect_supported_file(path: &Path) -> Option<DetectedFileKind> {
+    let mut detected = detect_supported_file_fast(path)?;
+    if detected.format == FileFormat::Sqlite && detected.compression == CompressionKind::None {
+        let is_generic_db = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("db"));
+        if is_generic_db && sniff_db_magic(path) == Some(DbMagicKind::DuckDb) {
+            detected.format = FileFormat::DuckDb;
+        }
+    }
+    Some(detected)
 }
 
 /// Formats a compact file badge including compression suffix (e.g. `TXT`, `CSV.gz`, `PKL.zst`).
@@ -265,8 +296,6 @@ pub fn open_shared_readonly(path: &Path) -> QpeekResult<File> {
 /// Opens `path` with full share mode, reads all bytes into memory, captures its `FileStamp`,
 /// and immediately drops the OS file handle before returning.
 pub fn read_bytes_unlocked(path: &Path) -> QpeekResult<(FileStamp, Vec<u8>)> {
-    use std::io::Read;
-
     let mut file = open_shared_readonly(path)?;
     let meta = file.metadata().map_err(|e| QpeekError::io(path, e))?;
     let stamp = FileStamp::from_metadata(&meta);
@@ -275,6 +304,429 @@ pub fn read_bytes_unlocked(path: &Path) -> QpeekResult<(FileStamp, Vec<u8>)> {
         .map_err(|e| QpeekError::io(path, e))?;
     drop(file);
     Ok((stamp, buf))
+}
+
+/// Default safety cap (1 GiB) for streaming in-memory outer `.gz` / `.zst` decompression.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Streams a file through a caller-supplied streaming decoder (`GzDecoder` / `zstd::Decoder`)
+/// directly into a single output buffer without holding a duplicate compressed `raw: Vec<u8>` buffer
+/// in memory, enforcing `max_bytes` against decompression bombs and dropping the OS handle immediately.
+pub fn read_decoded_stream_unlocked<F, R>(
+    path: &Path,
+    max_bytes: usize,
+    build_decoder: F,
+) -> QpeekResult<(FileStamp, Vec<u8>)>
+where
+    F: FnOnce(BufReader<File>) -> QpeekResult<R>,
+    R: Read,
+{
+    let file = open_shared_readonly(path)?;
+    let meta = file.metadata().map_err(|e| QpeekError::io(path, e))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let est_cap = (meta.len().saturating_mul(2) as usize).min(max_bytes.min(64 * 1024 * 1024));
+    let mut out = Vec::with_capacity(est_cap);
+    let buf_reader = BufReader::with_capacity(256 * 1024, file);
+    let decoder = build_decoder(buf_reader)?;
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| QpeekError::engine("Decompress", format!("stream decode error: {e}")))?;
+
+    if out.len() > max_bytes {
+        return Err(QpeekError::engine(
+            "Decompress",
+            format!(
+                "Decompressed stream '{}' exceeds safety cap ({} MiB)",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+
+    Ok((stamp, out))
+}
+
+/// Checks whether `path` resides on a UNC network share (`\\server\share`) or mapped SMB network drive (`Z:\`).
+/// Results are memoized per drive root so repeated checks cost ~0 ns and 0 syscalls.
+pub fn is_network_path(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    let b = raw.as_bytes();
+    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return true;
+    }
+    if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") && !raw.starts_with(r"\\.\") {
+        return true;
+    }
+    if raw.starts_with("//") && !raw.starts_with("//?/") && !raw.starts_with("//./") {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        const DRIVE_REMOTE: u32 = 4;
+
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive_root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+            static DRIVE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+            let cache = DRIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = cache.lock() {
+                if let Some(&is_net) = guard.get(&drive_root) {
+                    return is_net;
+                }
+            }
+            let wide: Vec<u16> = OsStr::new(&drive_root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            let is_net = drive_type == DRIVE_REMOTE;
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(drive_root, is_net);
+            }
+            return is_net;
+        }
+    }
+
+    false
+}
+
+// ============================================================================
+// 250ms Sliding Micro-Lease Read-Only Handle Pool (SMB2 Read-Cache Accelerator)
+// ============================================================================
+
+const MICRO_LEASE_TTL: Duration = Duration::from_millis(250);
+const MAX_POOLED_LEASES: usize = 16;
+
+struct PooledFileEntry {
+    file: Arc<File>,
+    stamp: FileStamp,
+    last_used: Instant,
+}
+
+static FILE_LEASE_POOL: OnceLock<Mutex<HashMap<PathBuf, PooledFileEntry>>> = OnceLock::new();
+
+fn lease_pool() -> &'static Mutex<HashMap<PathBuf, PooledFileEntry>> {
+    FILE_LEASE_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stateless, thread-safe positioned reader backed by an `Arc<File>` opened with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+///
+/// Reuses the underlying OS handle across rapid burst operations (initial open + first page,
+/// continuous scroll gestures, binary search) within a **250ms sliding window** so Windows SMB2
+/// client read-caching (`R`) leases stay alive, and automatically releases to **0 handles** 250ms
+/// after scrolling stops.
+#[derive(Clone)]
+pub struct LeasedFile {
+    file: Arc<File>,
+    pos: u64,
+    stamp: FileStamp,
+}
+
+impl LeasedFile {
+    #[inline]
+    pub fn arc_file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    #[inline]
+    pub fn len(&self) -> u64 {
+        self.stamp.size_bytes
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.stamp.size_bytes == 0
+    }
+
+    #[inline]
+    pub fn stamp(&self) -> FileStamp {
+        self.stamp
+    }
+
+    /// Thread-safe positioned read (`OVERLAPPED` `ReadFile` on Windows; does not mutate shared OS cursor).
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            self.file.seek_read(buf, offset)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(buf, offset)
+        }
+    }
+
+    /// Reads exact `buf.len()` bytes starting at `offset` via stateless positioned I/O.
+    pub fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(offset, buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer in read_exact_at",
+                    ));
+                }
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for LeasedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.stamp.size_bytes && !buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.read_at(self.pos, buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for LeasedFile {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let new_pos: i128 = match style {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(off) => i128::from(self.stamp.size_bytes) + i128::from(off),
+            SeekFrom::Current(off) => i128::from(self.pos) + i128::from(off),
+        };
+        self.pos = u64::try_from(new_pos).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek position out of u64 range",
+            )
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// Checks out or opens a shared read-only `LeasedFile`.
+/// - On **SMB / UNC / mapped network drives** (`is_network_path(path)`): retains the shared handle in
+///   the 250ms sliding micro-lease pool so Windows SMB2 client read-caching (`R`) leases stay alive
+///   across multi-step opens and scroll bursts, dropping to 0 handles 250ms after scrolling stops.
+/// - On **local drives**: returns an immediate single-use `LeasedFile` (0ms post-call handle hold) so
+///   even immediate `RemoveDirectoryW` on parent folders succeeds without pending-delete entries.
+pub fn open_leased_readonly(path: &Path) -> QpeekResult<LeasedFile> {
+    let use_pool = is_network_path(path);
+    let now = Instant::now();
+    if use_pool {
+        if let Ok(mut pool) = lease_pool().lock() {
+            pool.retain(|_, entry| {
+                now.saturating_duration_since(entry.last_used) < MICRO_LEASE_TTL
+            });
+            if let Some(entry) = pool.get_mut(path) {
+                entry.last_used = now;
+                return Ok(LeasedFile {
+                    file: entry.file.clone(),
+                    pos: 0,
+                    stamp: entry.stamp,
+                });
+            }
+        }
+    }
+
+    let file = open_shared_readonly(path)?;
+    let meta = file.metadata().map_err(|e| QpeekError::io(path, e))?;
+    let stamp = FileStamp::from_metadata(&meta);
+    let arc_file = Arc::new(file);
+
+    if use_pool {
+        if let Ok(mut pool) = lease_pool().lock() {
+            if pool.len() >= MAX_POOLED_LEASES && !pool.contains_key(path) {
+                if let Some(oldest_key) = pool
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    pool.remove(&oldest_key);
+                }
+            }
+            pool.insert(
+                path.to_path_buf(),
+                PooledFileEntry {
+                    file: arc_file.clone(),
+                    stamp,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+    }
+
+    Ok(LeasedFile {
+        file: arc_file,
+        pos: 0,
+        stamp,
+    })
+}
+
+/// Closes any pooled micro-lease file handles that have been idle for `>= 250 ms`.
+/// Drops expired OS handles OUTSIDE the pool mutex so slow SMB closes never stall other threads.
+/// Returns `true` if any active leases remain in the pool (so the worker timer stays armed).
+pub fn reap_expired_file_leases() -> bool {
+    let now = Instant::now();
+    let mut expired: Vec<PooledFileEntry> = Vec::new();
+    let remaining = if let Ok(mut pool) = lease_pool().lock() {
+        let stale_keys: Vec<PathBuf> = pool
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_used) >= MICRO_LEASE_TTL)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale_keys {
+            if let Some(entry) = pool.remove(&k) {
+                expired.push(entry);
+            }
+        }
+        !pool.is_empty()
+    } else {
+        false
+    };
+    drop(expired);
+    remaining
+}
+
+/// Immediately drops pooled micro-lease file handles (for a single `Some(path)` or all files when `None`).
+pub fn evict_file_leases(path: Option<&Path>) {
+    let mut evicted: Vec<PooledFileEntry> = Vec::new();
+    if let Ok(mut pool) = lease_pool().lock() {
+        match path {
+            Some(p) => {
+                if let Some(e) = pool.remove(p) {
+                    evicted.push(e);
+                }
+            }
+            None => {
+                evicted.extend(pool.drain().map(|(_, v)| v));
+            }
+        }
+    }
+    drop(evicted);
+}
+
+/// Immediately drops pooled micro-lease file handles located under `dir_prefix`.
+pub fn evict_file_leases_prefix(dir_prefix: &Path) {
+    let mut evicted: Vec<PooledFileEntry> = Vec::new();
+    if let Ok(mut pool) = lease_pool().lock() {
+        let keys: Vec<PathBuf> = pool
+            .keys()
+            .filter(|k| k.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(e) = pool.remove(&k) {
+                evicted.push(e);
+            }
+        }
+    }
+    drop(evicted);
+}
+
+// ============================================================================
+// Global Cross-Engine Cache Memory Budget (384 MiB Soft Cap)
+// ============================================================================
+
+pub const GLOBAL_ENGINE_CACHE_BUDGET_BYTES: usize = 384 * 1024 * 1024;
+
+struct GlobalBudgetState {
+    entries: HashMap<(FileFormat, PathBuf), usize>,
+    lru: Vec<(FileFormat, PathBuf)>,
+    total_bytes: usize,
+}
+
+static GLOBAL_BUDGET: OnceLock<Mutex<GlobalBudgetState>> = OnceLock::new();
+
+fn global_budget() -> &'static Mutex<GlobalBudgetState> {
+    GLOBAL_BUDGET.get_or_init(|| {
+        Mutex::new(GlobalBudgetState {
+            entries: HashMap::new(),
+            lru: Vec::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+/// Records or updates an engine's cached RAM usage for `(format, path)` in the global cross-engine budget.
+pub fn global_cache_record(format: FileFormat, path: &Path, bytes: usize) {
+    if let Ok(mut st) = global_budget().lock() {
+        let key = (format, path.to_path_buf());
+        if let Some(prev) = st.entries.insert(key.clone(), bytes) {
+            st.total_bytes = st.total_bytes.saturating_sub(prev);
+        }
+        st.total_bytes = st.total_bytes.saturating_add(bytes);
+        st.lru.retain(|k| k != &key);
+        st.lru.push(key);
+    }
+}
+
+/// Marks `(format, path)` as recently accessed in the global cross-engine LRU order.
+pub fn global_cache_touch(format: FileFormat, path: &Path) {
+    if let Ok(mut st) = global_budget().lock() {
+        let key = (format, path.to_path_buf());
+        if st.entries.contains_key(&key) {
+            st.lru.retain(|k| k != &key);
+            st.lru.push(key);
+        }
+    }
+}
+
+/// Removes `(format, path)` (or all entries for `format` when `path.is_none()`) from global budget accounting.
+pub fn global_cache_remove(format: FileFormat, path: Option<&Path>) {
+    if let Ok(mut st) = global_budget().lock() {
+        match path {
+            Some(p) => {
+                let key = (format, p.to_path_buf());
+                if let Some(prev) = st.entries.remove(&key) {
+                    st.total_bytes = st.total_bytes.saturating_sub(prev);
+                }
+                st.lru.retain(|k| k != &key);
+            }
+            None => {
+                let mut removed = 0usize;
+                st.entries.retain(|(fmt, _), bytes| {
+                    if *fmt == format {
+                        removed = removed.saturating_add(*bytes);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                st.total_bytes = st.total_bytes.saturating_sub(removed);
+                st.lru.retain(|(fmt, _)| *fmt != format);
+            }
+        }
+    }
+}
+
+/// Pops global LRU victims whenever combined cached bytes across all engines exceed `GLOBAL_ENGINE_CACHE_BUDGET_BYTES`.
+pub fn global_cache_pop_victims(budget_bytes: usize) -> Vec<(FileFormat, PathBuf)> {
+    let mut victims = Vec::new();
+    if let Ok(mut st) = global_budget().lock() {
+        while st.total_bytes > budget_bytes && st.lru.len() > 1 {
+            let victim = st.lru.remove(0);
+            if let Some(bytes) = st.entries.remove(&victim) {
+                st.total_bytes = st.total_bytes.saturating_sub(bytes);
+            }
+            victims.push(victim);
+        }
+    }
+    victims
 }
 
 fn is_hidden_entry(name: &str, meta: &fs::Metadata) -> bool {
@@ -323,7 +775,7 @@ pub fn scan_directory_shallow(dir: &Path) -> QpeekResult<Vec<TreeNode>> {
         if meta.is_dir() {
             dirs.push((name_str.to_string(), path));
         } else if meta.is_file() {
-            if let Some(detected) = detect_supported_file(&path) {
+            if let Some(detected) = detect_supported_file_fast(&path) {
                 files.push((name_str.to_string(), path, detected, meta.len()));
             }
         }
@@ -678,5 +1130,16 @@ mod tests {
             sniff_db_magic(&enc_p),
             Some(DbMagicKind::UnknownOrEncrypted)
         );
+    }
+
+    #[test]
+    fn clean_file_stem_handles_cjk_and_short_extensions_without_panic() {
+        assert_eq!(clean_file_stem(Path::new("行情.h5")), "行情");
+        assert_eq!(clean_file_stem(Path::new("数据.pq")), "数据");
+        assert_eq!(clean_file_stem(Path::new("因子.pk")), "因子");
+        assert_eq!(clean_file_stem(Path::new("市场.db")), "市场");
+        assert_eq!(clean_file_stem(Path::new("行情.parquet.zst")), "行情");
+        assert_eq!(clean_file_stem(Path::new("数据.csv.gz")), "数据");
+        assert_eq!(clean_file_stem(Path::new("数据a")), "数据a");
     }
 }

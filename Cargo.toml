@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.20261208"
+version = "0.7.20261221"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["bwq"]
@@ -49,6 +49,7 @@ zstd-sys = { version = "2.0.16", default-features = false }
 arrow-array = "58.3"
 arrow-ipc = { version = "58.3", default-features = false, features = ["lz4", "zstd"] }
 arrow-schema = "58.3"
+bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 parquet = { version = "58.3", default-features = false, features = [
     "arrow",
@@ -129,3 +130,25 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.lz4_flex]
 opt-level = 3
+[profile.release.package.hdf5-metno-src]
+opt-level = 3
+[profile.release.package.hdf5-metno-sys]
+opt-level = 3
+[profile.release.package.hdf5-metno]
+opt-level = 3
+[profile.release.package.blosc-src]
+opt-level = 3
+[profile.release.package.libz-sys]
+opt-level = 3
+[profile.release.package.lz4-sys]
+opt-level = 3
+[profile.release.package.lzf-sys]
+opt-level = 3
+[profile.release.package.snappy_src]
+opt-level = 3
+[profile.release.package.sqlite3mc-src]
+opt-level = 3
+# Note (S3 size invariant): Do NOT set `opt-level = 3` on `gpui-*` or `qpeek-app`!
+# Under `lto = "fat"`, `-O3` unrolls/inlines thousands of monomorphized GPUI UI closures (+25 MiB bloat),
+# whereas keeping UI glue at `[profile.release] opt-level = "s"` keeps `qpeek.exe` at ~21 MiB with 0 I/O or 120FPS loss.
+

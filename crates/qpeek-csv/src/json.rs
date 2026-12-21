@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use qpeek_core::{
-    detect_supported_file, has_symbol_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, open_shared_readonly, ChartDataResult, ChartSeriesKind,
-    ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema, CompressionKind, CsvEncodingChoice,
-    DataSource, DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, LogicalType,
-    OhlcvBar, QpeekError, QpeekResult, SliceRequest, StreamingLineDownsampler,
-    StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    detect_supported_file_fast, evict_file_leases, global_cache_record, global_cache_remove,
+    global_cache_touch, has_symbol_column_hint, infer_column_timestamp_encoding_f64,
+    infer_column_timestamp_encoding_i64, is_network_path, open_leased_readonly,
+    read_bytes_unlocked, read_decoded_stream_unlocked, ChartDataResult, ChartSeriesKind,
+    ChartSeriesRequest, ColumnData, ColumnRole, ColumnSchema, CompactStringBuilder,
+    CompressionKind, CsvEncodingChoice, DataSource, DatasetAddress, DatasetMeta, FileFormat,
+    FileStamp, KeyValueAttr, LogicalType, OhlcvBar, QpeekError, QpeekResult, SliceRequest,
+    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 use serde_json::Value;
 
@@ -24,6 +26,9 @@ const SNIFF_READ_BYTES: usize = 64 * 1024;
 const CHART_SCAN_CHUNK_ROWS: usize = 4096;
 const MAX_TREE_DEPTH: usize = 6;
 const MAX_TREE_CHILDREN: usize = 512;
+const SMB_DEFER_JSONL_BYTES: u64 = 2 * 1024 * 1024;
+const LOCAL_DEFER_JSONL_BYTES: u64 = 64 * 1024 * 1024;
+const FAST_OPEN_JSONL_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferredKind {
@@ -191,13 +196,22 @@ impl JsonEngine {
         let current_stamp = FileStamp::capture(path)?;
         let existing = {
             let guard = self.cache.lock().unwrap();
-            guard.get(path).cloned()
+            if let Some(cached) = guard.get(path) {
+                if cached.stamp == current_stamp {
+                    let mut lru = self.lru.lock().unwrap();
+                    lru.retain(|k| k != path);
+                    lru.push(path.to_path_buf());
+                    global_cache_touch(FileFormat::Json, path);
+                    return Ok(cached.clone());
+                }
+                Some(cached.clone())
+            } else {
+                None
+            }
         };
 
         if let Some(cached) = &existing {
-            if cached.stamp == current_stamp {
-                return Ok(cached.clone());
-            }
+            evict_file_leases(Some(path));
             // Fast path: growing uncompressed JSONL -> incremental tail index extension
             if let CachedJsonPayload::Lines(lines) = &cached.payload {
                 if matches!(lines.backing, JsonBacking::File(_))
@@ -241,8 +255,10 @@ impl JsonEngine {
             let evict = lru.remove(0);
             if let Some(old) = cache.remove(&evict) {
                 total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes());
+                global_cache_remove(FileFormat::Json, Some(&evict));
             }
         }
+        global_cache_record(FileFormat::Json, &key, incoming);
         lru.push(key.clone());
         cache.insert(key, value);
     }
@@ -294,46 +310,38 @@ fn sniff_is_jsonl(sample: &[u8]) -> bool {
 }
 
 fn read_sample_bytes(path: &Path, file_len: u64) -> QpeekResult<Vec<u8>> {
-    let mut file = open_shared_readonly(path)?;
-    let mut buf = vec![0u8; SNIFF_READ_BYTES.min(file_len as usize)];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = file
-            .read(&mut buf[filled..])
-            .map_err(|e| QpeekError::io(path, e))?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
+    let file = open_leased_readonly(path)?;
+    let want = SNIFF_READ_BYTES.min(file_len as usize);
+    let mut buf = vec![0u8; want];
+    let filled = file
+        .read_at(0, &mut buf)
+        .map_err(|source| QpeekError::io(path, source))?;
     buf.truncate(filled);
     drop(file);
     Ok(buf)
 }
 
-fn decompress_outer(path: &Path, stamp: FileStamp, comp: CompressionKind) -> QpeekResult<Vec<u8>> {
-    let mut file = open_shared_readonly(path)?;
-    let mut raw = Vec::with_capacity(stamp.size_bytes as usize);
-    file.read_to_end(&mut raw)
-        .map_err(|e| QpeekError::io(path, e))?;
-    drop(file);
-
+fn decompress_outer(path: &Path, _stamp: FileStamp, comp: CompressionKind) -> QpeekResult<Vec<u8>> {
     match comp {
-        CompressionKind::None => Ok(raw),
+        CompressionKind::None => read_bytes_unlocked(path).map(|(_, b)| b),
         CompressionKind::Gzip => {
-            let mut dec = flate2::read::GzDecoder::new(raw.as_slice());
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| QpeekError::engine("JSON", format!("gzip decode error: {e}")))?;
-            Ok(out)
+            read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                Ok(flate2::bufread::MultiGzDecoder::new(reader))
+            })
+            .map(|(_, b)| b)
         }
-        CompressionKind::Zstd => zstd::stream::decode_all(raw.as_slice())
-            .map_err(|e| QpeekError::engine("JSON", format!("zstd decode error: {e}"))),
+        CompressionKind::Zstd => {
+            read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                zstd::stream::read::Decoder::with_buffer(reader)
+                    .map_err(|e| QpeekError::engine("JSON", format!("zstd decode error: {e}")))
+            })
+            .map(|(_, b)| b)
+        }
     }
 }
 
 fn build_cached_json(path: &Path, stamp: FileStamp) -> QpeekResult<CachedJson> {
-    let compression = detect_supported_file(path)
+    let compression = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
 
@@ -346,12 +354,27 @@ fn build_cached_json(path: &Path, stamp: FileStamp) -> QpeekResult<CachedJson> {
             let use_jsonl = ext_jsonl || sniff_is_jsonl(&sample);
 
             if use_jsonl {
-                let index = SparseLineIndex::build_from_file(
-                    path,
-                    start_offset,
-                    CsvEncodingChoice::Utf8,
-                    false,
-                )?;
+                let defer_threshold = if is_network_path(path) {
+                    SMB_DEFER_JSONL_BYTES
+                } else {
+                    LOCAL_DEFER_JSONL_BYTES
+                };
+                let index = if stamp.size_bytes > defer_threshold {
+                    SparseLineIndex::build_prefix_from_file(
+                        path,
+                        start_offset,
+                        FAST_OPEN_JSONL_PREFIX_BYTES,
+                        CsvEncodingChoice::Utf8,
+                        false,
+                    )?
+                } else {
+                    SparseLineIndex::build_from_file(
+                        path,
+                        start_offset,
+                        CsvEncodingChoice::Utf8,
+                        false,
+                    )?
+                };
                 let sample_lines = index.read_records_from_file(path, 0, SAMPLE_JSONL_LINES)?;
                 let (layout, schemas) = infer_jsonl_schema(&sample_lines);
                 Ok(CachedJson {
@@ -694,26 +717,22 @@ fn build_column_data_from_values(
             }
         }
         _ => {
-            let mut values = Vec::with_capacity(n);
-            let mut validity = Vec::with_capacity(n);
-            let mut any_null = false;
+            let mut builder = CompactStringBuilder::with_capacity(n, n * 24);
             for v in vals {
                 match v {
                     None | Some(Value::Null) => {
-                        values.push(String::new());
-                        validity.push(false);
-                        any_null = true;
+                        builder.push_null();
+                    }
+                    Some(Value::String(s)) => {
+                        builder.push_str(s);
                     }
                     Some(other) => {
-                        values.push(value_to_display_string(other));
-                        validity.push(true);
+                        let formatted = value_to_display_string(other);
+                        builder.push_str(&formatted);
                     }
                 }
             }
-            ColumnData::Strings {
-                values,
-                validity: any_null.then_some(validity),
-            }
+            builder.finish()
         }
     }
 }
@@ -1008,34 +1027,37 @@ impl<'a> ResolvedJsonTable<'a> {
                 let slice = &entries[row_offset..end];
                 let mut out = Vec::with_capacity(col_indices.len());
                 for &ci in col_indices {
-                    let mut strs = Vec::with_capacity(len);
+                    let mut builder = CompactStringBuilder::with_capacity(len, len * 24);
                     for &(k, v) in slice {
-                        let s = match ci {
-                            0 => k.clone(),
-                            1 => json_type_tag(v).to_string(),
-                            2 => json_size_label(v),
-                            _ => json_preview_string(v, 140),
-                        };
-                        strs.push(s);
+                        match ci {
+                            0 => builder.push_str(k),
+                            1 => builder.push_str(json_type_tag(v)),
+                            2 => {
+                                let sz = json_size_label(v);
+                                builder.push_str(&sz);
+                            }
+                            _ => {
+                                let prev = json_preview_string(v, 140);
+                                builder.push_str(&prev);
+                            }
+                        }
                     }
-                    out.push(ColumnData::Strings {
-                        values: strs,
-                        validity: None,
-                    });
+                    out.push(builder.finish());
                 }
                 Ok(out)
             }
             Self::ScalarLeaf { value, .. } => {
                 let mut out = Vec::with_capacity(col_indices.len());
                 for &ci in col_indices {
-                    let s = match ci {
-                        0 => json_type_tag(value).to_string(),
-                        _ => value_to_display_string(value),
-                    };
-                    out.push(ColumnData::Strings {
-                        values: vec![s],
-                        validity: None,
-                    });
+                    let mut builder = CompactStringBuilder::with_capacity(1, 32);
+                    match ci {
+                        0 => builder.push_str(json_type_tag(value)),
+                        _ => {
+                            let disp = value_to_display_string(value);
+                            builder.push_str(&disp);
+                        }
+                    }
+                    out.push(builder.finish());
                 }
                 Ok(out)
             }
@@ -1461,15 +1483,11 @@ impl DataSource for JsonEngine {
 
     fn inspect_file_tree(&self, path: &Path) -> QpeekResult<(FileStamp, Vec<TreeNode>)> {
         let cached = self.load_or_refresh(path)?;
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("json")
-            .to_string();
+        let stem = qpeek_core::clean_file_stem(path).to_string();
 
         match &cached.payload {
             CachedJsonPayload::Lines(lines) => {
-                let rows = lines.index.total_records;
+                let rows = lines.index.effective_total_records();
                 let cols = lines.schemas.len();
                 let node = TreeNode {
                     id: format!("json:{}:/", path.display()),
@@ -1535,8 +1553,13 @@ impl DataSource for JsonEngine {
 
         match &cached.payload {
             CachedJsonPayload::Lines(lines) => {
-                let row_count = lines.index.total_records;
+                let row_count = lines.index.effective_total_records();
                 let col_count = lines.schemas.len();
+                let idx_suffix = if lines.index.is_partial {
+                    " · indexing…"
+                } else {
+                    ""
+                };
                 let layout_str = match &lines.layout {
                     JsonLinesLayout::ObjectKeys(_) => "JSON Lines (Objects)",
                     JsonLinesLayout::ArrayPositional => "JSON Lines (Arrays)",
@@ -1562,7 +1585,9 @@ impl DataSource for JsonEngine {
                     raw_shape: vec![row_count, col_count],
                     columns: lines.schemas.clone(),
                     attributes,
-                    storage_summary: Some(format!("{layout_str} · Sparse Index{comp_suffix}")),
+                    storage_summary: Some(format!(
+                        "{layout_str} · Sparse Index{comp_suffix}{idx_suffix}"
+                    )),
                     csv_info: None,
                 })
             }
@@ -1603,11 +1628,19 @@ impl DataSource for JsonEngine {
     }
 
     fn read_table_slice(&self, req: &SliceRequest) -> QpeekResult<TableSlice> {
-        let cached = self.load_or_refresh(&req.address.file_path)?;
+        let mut cached = self.load_or_refresh(&req.address.file_path)?;
+        if let CachedJsonPayload::Lines(lines) = &cached.payload {
+            if lines.index.is_partial
+                && req.row_offset.saturating_add(req.row_limit) > lines.index.total_records
+            {
+                let _ = self.finalize_background_index(&req.address);
+                cached = self.load_or_refresh(&req.address.file_path)?;
+            }
+        }
 
         match &cached.payload {
             CachedJsonPayload::Lines(lines) => {
-                let total_rows = lines.index.total_records;
+                let total_rows = lines.index.effective_total_records();
                 let col_indices = match &req.col_indices {
                     Some(c) => c.clone(),
                     None => (0..lines.schemas.len()).collect(),
@@ -1680,6 +1713,13 @@ impl DataSource for JsonEngine {
     }
 
     fn read_chart_series(&self, req: &ChartSeriesRequest) -> QpeekResult<ChartDataResult> {
+        if let Ok(cached) = self.load_or_refresh(&req.address.file_path) {
+            if let CachedJsonPayload::Lines(lines) = &cached.payload {
+                if lines.index.is_partial {
+                    let _ = self.finalize_background_index(&req.address);
+                }
+            }
+        }
         let meta = self.inspect_dataset_meta(&req.address)?;
         let total_rows = meta.row_count;
         if total_rows == 0 || req.row_start >= total_rows {
@@ -1856,6 +1896,71 @@ impl DataSource for JsonEngine {
         }
     }
 
+    fn finalize_background_index(
+        &self,
+        address: &DatasetAddress,
+    ) -> QpeekResult<Option<(usize, FileStamp, Option<String>)>> {
+        let existing = {
+            let guard = self.cache.lock().unwrap();
+            guard.get(&address.file_path).cloned()
+        };
+        let Some(cached) = existing else {
+            return Ok(None);
+        };
+        let CachedJsonPayload::Lines(lines) = &cached.payload else {
+            return Ok(None);
+        };
+        if !lines.index.is_partial {
+            return Ok(None);
+        }
+        let JsonBacking::File(ref file_path) = lines.backing else {
+            return Ok(None);
+        };
+        let cur_stamp = FileStamp::capture(file_path)?;
+        if cur_stamp != cached.stamp {
+            evict_file_leases(Some(file_path));
+        }
+        let full_index = lines.index.refresh_from_file(file_path)?;
+        let exact_rows = full_index.total_records;
+        let comp_suffix = match cached.compression {
+            CompressionKind::None => "",
+            CompressionKind::Gzip => " · gzip",
+            CompressionKind::Zstd => " · zstd",
+        };
+        let layout_str = match &lines.layout {
+            JsonLinesLayout::ObjectKeys(_) => "JSON Lines (Objects)",
+            JsonLinesLayout::ArrayPositional => "JSON Lines (Arrays)",
+            JsonLinesLayout::SingleValue => "JSON Lines (Values)",
+        };
+        let summary = Some(format!("{layout_str} · Sparse Index{comp_suffix}"));
+        let updated = Arc::new(CachedJson {
+            stamp: cur_stamp,
+            compression: cached.compression,
+            payload: CachedJsonPayload::Lines(JsonLinesData {
+                backing: JsonBacking::File(file_path.clone()),
+                index: full_index,
+                layout: lines.layout.clone(),
+                schemas: lines.schemas.clone(),
+            }),
+        });
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if !cache
+                .get(file_path)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cached))
+            {
+                return Ok(None);
+            }
+            let mut lru = self.lru.lock().unwrap();
+            lru.retain(|k| k != file_path);
+            lru.push(file_path.clone());
+            let approx = updated.approx_ram_bytes();
+            cache.insert(file_path.clone(), updated);
+            global_cache_record(FileFormat::Json, file_path, approx);
+        }
+        Ok(Some((exact_rows, cur_stamp, summary)))
+    }
+
     fn invalidate_cache(&self, path: Option<&Path>) {
         let mut cache = self.cache.lock().unwrap();
         let mut lru = self.lru.lock().unwrap();
@@ -1863,11 +1968,28 @@ impl DataSource for JsonEngine {
             Some(p) => {
                 cache.remove(p);
                 lru.retain(|k| k != p);
+                global_cache_remove(FileFormat::Json, Some(p));
             }
             None => {
                 cache.clear();
                 lru.clear();
+                global_cache_remove(FileFormat::Json, None);
             }
+        }
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        let mut cache = self.cache.lock().unwrap();
+        let mut lru = self.lru.lock().unwrap();
+        let victims: Vec<PathBuf> = cache
+            .keys()
+            .filter(|k| k.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            cache.remove(&v);
+            lru.retain(|k| k != &v);
+            global_cache_remove(FileFormat::Json, Some(&v));
         }
     }
 }

@@ -7,24 +7,26 @@ mod tests;
 
 pub use json::JsonEngine;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use qpeek_core::{
-    detect_supported_file, open_shared_readonly, ChartDataResult, ChartSeriesKind,
-    ChartSeriesRequest, ColumnSchema, CompressionKind, CsvDelimiterChoice, CsvDialectInfo,
-    CsvDialectOverride, CsvEncodingChoice, DataSource, DatasetAddress, DatasetMeta, FileFormat,
-    FileStamp, KeyValueAttr, OhlcvBar, QpeekError, QpeekResult, SliceRequest,
-    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    detect_supported_file_fast, evict_file_leases, global_cache_record, global_cache_remove,
+    global_cache_touch, is_network_path, open_leased_readonly, read_decoded_stream_unlocked,
+    ChartDataResult, ChartSeriesKind, ChartSeriesRequest, ColumnSchema, CompressionKind,
+    CsvDelimiterChoice, CsvDialectInfo, CsvDialectOverride, CsvEncodingChoice, DataSource,
+    DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, OhlcvBar, QpeekError,
+    QpeekResult, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice,
+    TreeNode, TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
 use crate::encoding::{decode_bytes, is_utf16, resolve_encoding};
 use crate::index::SparseLineIndex;
 use crate::parser::{
     infer_column_schemas, parse_f64_cell, parse_i64_cell, parse_records_to_columns, sniff_dialect,
-    split_record_fields,
+    split_record_fields, split_record_fields_cow,
 };
 
 const MAX_CACHED_CSV_ENTRIES: usize = 16;
@@ -33,7 +35,11 @@ const MAX_CACHED_CSV_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PREV_INDICES: usize = 16;
 const SAMPLE_READ_BYTES: usize = 64 * 1024;
 const SAMPLE_SCHEMA_ROWS: usize = 256;
-const CHART_SCAN_CHUNK_ROWS: usize = 4096;
+/// Threshold above which cold open scans a 2 MiB prefix for instant `< 25 ms` paint
+/// and finishes full `SparseLineIndex` construction on `qpeek-io-bg`.
+const SMB_DEFER_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+const LOCAL_DEFER_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const FAST_OPEN_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CsvCacheKey {
@@ -68,10 +74,11 @@ impl CachedCsv {
     }
 
     fn data_row_count(&self) -> usize {
+        let recs = self.index.effective_total_records();
         if self.dialect.has_header {
-            self.index.total_records.saturating_sub(1)
+            recs.saturating_sub(1)
         } else {
-            self.index.total_records
+            recs
         }
     }
 
@@ -103,6 +110,9 @@ impl CachedCsv {
             CompressionKind::None => {}
             CompressionKind::Gzip => parts.push("gzip".to_string()),
             CompressionKind::Zstd => parts.push("zstd".to_string()),
+        }
+        if self.index.is_partial {
+            parts.push("indexing…".to_string());
         }
         parts.join(" · ")
     }
@@ -146,13 +156,23 @@ impl CsvEngine {
 
         let existing = {
             let guard = self.cache.lock().unwrap();
-            guard.get(&key).cloned()
+            if let Some(cached) = guard.get(&key) {
+                if cached.stamp == current_stamp {
+                    let mut lru = self.lru.lock().unwrap();
+                    lru.retain(|k| k != &key);
+                    lru.push(key);
+                    global_cache_touch(FileFormat::Csv, path);
+                    return Ok(cached.clone());
+                }
+                Some(cached.clone())
+            } else {
+                None
+            }
         };
 
         if let Some(cached) = &existing {
-            if cached.stamp == current_stamp {
-                return Ok(cached.clone());
-            }
+            // File stamp changed on disk: drop any SMB micro-lease carrying stale size/handle first.
+            evict_file_leases(Some(path));
             // Fast path: uncompressed file grew -> incremental tail index extension!
             if matches!(cached.backing, CsvBacking::File(_))
                 && current_stamp.size_bytes > cached.stamp.size_bytes
@@ -181,6 +201,19 @@ impl CsvEngine {
         Ok(built)
     }
 
+    fn sync_path_global_budget(cache: &HashMap<CsvCacheKey, Arc<CachedCsv>>, path: &Path) {
+        let sum_bytes: usize = cache
+            .iter()
+            .filter(|(k, _)| k.path == path)
+            .map(|(_, v)| v.approx_ram_bytes() + 1024)
+            .sum();
+        if sum_bytes == 0 {
+            global_cache_remove(FileFormat::Csv, Some(path));
+        } else {
+            global_cache_record(FileFormat::Csv, path, sum_bytes);
+        }
+    }
+
     fn put_cache(&self, key: CsvCacheKey, value: Arc<CachedCsv>) {
         let mut cache = self.cache.lock().unwrap();
         let mut lru = self.lru.lock().unwrap();
@@ -189,6 +222,7 @@ impl CsvEngine {
 
         let incoming_bytes = value.approx_ram_bytes();
         let mut total_bytes: usize = cache.values().map(|v| v.approx_ram_bytes()).sum();
+        let mut touched_paths = vec![key.path.clone()];
         while !lru.is_empty()
             && (lru.len() >= MAX_CACHED_CSV_ENTRIES
                 || total_bytes.saturating_add(incoming_bytes) > MAX_CACHED_CSV_BYTES)
@@ -196,10 +230,14 @@ impl CsvEngine {
             let evict = lru.remove(0);
             if let Some(old) = cache.remove(&evict) {
                 total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes());
+                touched_paths.push(evict.path);
             }
         }
         lru.push(key.clone());
         cache.insert(key, value);
+        for p in touched_paths {
+            Self::sync_path_global_budget(&cache, &p);
+        }
     }
 }
 
@@ -209,48 +247,37 @@ fn build_cached_csv(
     override_spec: CsvDialectOverride,
     prev_index: Option<SparseLineIndex>,
 ) -> QpeekResult<CachedCsv> {
-    let compression = detect_supported_file(path)
+    let compression = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
 
     let (sample_bytes, backing) = match compression {
         CompressionKind::None => {
-            // Read only up to 64 KB sample, then immediately drop OS handle
-            let mut file = open_shared_readonly(path)?;
-            let mut buf = vec![0u8; SAMPLE_READ_BYTES.min(stamp.size_bytes as usize)];
-            let mut filled = 0usize;
-            while filled < buf.len() {
-                let n = file
-                    .read(&mut buf[filled..])
-                    .map_err(|e| QpeekError::io(path, e))?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
+            // Read only up to 64 KB sample via leased handle (reused by prefix/index scan over SMB!)
+            let file = open_leased_readonly(path)?;
+            let want = SAMPLE_READ_BYTES.min(stamp.size_bytes as usize);
+            let mut buf = vec![0u8; want];
+            let filled = file
+                .read_at(0, &mut buf)
+                .map_err(|source| QpeekError::io(path, source))?;
             buf.truncate(filled);
             drop(file);
             (buf, CsvBacking::File(path.to_path_buf()))
         }
-        CompressionKind::Gzip | CompressionKind::Zstd => {
-            let mut file = open_shared_readonly(path)?;
-            let mut raw = Vec::with_capacity(stamp.size_bytes as usize);
-            file.read_to_end(&mut raw)
-                .map_err(|e| QpeekError::io(path, e))?;
-            drop(file);
-
-            let decompressed = match compression {
-                CompressionKind::Gzip => {
-                    let mut dec = flate2::read::GzDecoder::new(raw.as_slice());
-                    let mut out = Vec::new();
-                    dec.read_to_end(&mut out)
-                        .map_err(|e| QpeekError::engine("csv", format!("gzip decode error: {e}")))?;
-                    out
-                }
-                CompressionKind::Zstd => zstd::stream::decode_all(raw.as_slice())
-                    .map_err(|e| QpeekError::engine("csv", format!("zstd decode error: {e}")))?,
-                CompressionKind::None => unreachable!(),
-            };
+        CompressionKind::Gzip => {
+            let (_st, decompressed) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    Ok(flate2::bufread::MultiGzDecoder::new(reader))
+                })?;
+            let sample = decompressed[..decompressed.len().min(SAMPLE_READ_BYTES)].to_vec();
+            (sample, CsvBacking::Memory(Arc::new(decompressed)))
+        }
+        CompressionKind::Zstd => {
+            let (_st, decompressed) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    zstd::stream::read::Decoder::with_buffer(reader)
+                        .map_err(|e| QpeekError::engine("csv", format!("zstd decode error: {e}")))
+                })?;
             let sample = decompressed[..decompressed.len().min(SAMPLE_READ_BYTES)].to_vec();
             (sample, CsvBacking::Memory(Arc::new(decompressed)))
         }
@@ -278,7 +305,7 @@ fn build_cached_csv(
         CsvDelimiterChoice::None | CsvDelimiterChoice::Whitespace
     );
 
-    // 3. Build or incrementally extend SIMD SparseLineIndex (zero-hold file handle or memory buffer)
+    // 3. Build or incrementally extend SIMD SparseLineIndex (two-stage prefix open on SMB / >64 MiB files!)
     let index = match &backing {
         CsvBacking::File(p) => {
             if let Some(prev) = prev_index.filter(|pi| {
@@ -288,7 +315,27 @@ fn build_cached_csv(
             }) {
                 prev.refresh_from_file(p)?
             } else {
-                SparseLineIndex::build_from_file(p, start_offset, detected_enc.choice, quote_aware)?
+                let defer_threshold = if is_network_path(p) {
+                    SMB_DEFER_INDEX_BYTES
+                } else {
+                    LOCAL_DEFER_INDEX_BYTES
+                };
+                if stamp.size_bytes > defer_threshold {
+                    SparseLineIndex::build_prefix_from_file(
+                        p,
+                        start_offset,
+                        FAST_OPEN_PREFIX_BYTES,
+                        detected_enc.choice,
+                        quote_aware,
+                    )?
+                } else {
+                    SparseLineIndex::build_from_file(
+                        p,
+                        start_offset,
+                        detected_enc.choice,
+                        quote_aware,
+                    )?
+                }
             }
         }
         CsvBacking::Memory(bytes) => {
@@ -504,7 +551,18 @@ impl DataSource for CsvEngine {
 
     fn read_table_slice(&self, req: &SliceRequest) -> QpeekResult<TableSlice> {
         let override_spec = req.address.csv_override.unwrap_or_default();
-        let cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+        let mut cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+        if cached.index.is_partial {
+            let header_rows = usize::from(cached.dialect.has_header);
+            let req_rec_end = req
+                .row_offset
+                .saturating_add(header_rows)
+                .saturating_add(req.row_limit);
+            if req_rec_end > cached.index.total_records {
+                let _ = self.finalize_background_index(&req.address);
+                cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+            }
+        }
         let total_rows = cached.data_row_count();
         let total_cols = cached.schemas.len();
 
@@ -547,7 +605,11 @@ impl DataSource for CsvEngine {
 
     fn read_chart_series(&self, req: &ChartSeriesRequest) -> QpeekResult<ChartDataResult> {
         let override_spec = req.address.csv_override.unwrap_or_default();
-        let cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+        let mut cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+        if cached.index.is_partial {
+            let _ = self.finalize_background_index(&req.address);
+            cached = self.load_or_refresh(&req.address.file_path, override_spec)?;
+        }
         let total_rows = cached.data_row_count();
         let start = req.row_start.min(total_rows);
         let end = req.row_end.unwrap_or(total_rows).min(total_rows);
@@ -571,6 +633,11 @@ impl DataSource for CsvEngine {
         }
 
         let delimiter = cached.dialect.delimiter;
+        let rec_start = if cached.dialect.has_header {
+            start.saturating_add(1)
+        } else {
+            start
+        };
         match &req.kind {
             ChartSeriesKind::Line { x_col, y_cols } => {
                 let valid_y_cols: Vec<usize> = y_cols
@@ -589,25 +656,36 @@ impl DataSource for CsvEngine {
                     })
                     .collect();
 
-                let mut offset = start;
-                while offset < end {
-                    let take = (end - offset).min(CHART_SCAN_CHUNK_ROWS);
-                    let records = cached.read_data_records(offset, take)?;
-                    if records.is_empty() {
-                        break;
-                    }
-                    for (local_i, rec) in records.iter().enumerate() {
-                        let seq_idx = (offset - start) + local_i;
-                        let fields = split_record_fields(rec, delimiter);
-                        let xv = x_col.and_then(|xc| fields.get(xc).and_then(|s| parse_f64_cell(s)));
-                        for (s_idx, &yc) in valid_y_cols.iter().enumerate() {
-                            if let Some(yv) = fields.get(yc).and_then(|s| parse_f64_cell(s)) {
-                                downsamplers[s_idx].1.push(seq_idx, xv, yv);
-                            }
+                let mut fields: Vec<Cow<'_, str>> = Vec::with_capacity(cached.schemas.len());
+                let mut process_line = |seq_idx: usize, rec: &str| {
+                    // SAFETY of Cow lifetime: `fields` is cleared at the start of every call and only borrowed within this closure
+                    fields.clear();
+                    let mut local_fields: Vec<Cow<'_, str>> =
+                        std::mem::take(&mut fields).into_iter().map(|_| Cow::Borrowed("")).collect();
+                    local_fields.clear();
+                    split_record_fields_cow(rec, delimiter, &mut local_fields);
+                    let xv = x_col.and_then(|xc| local_fields.get(xc).and_then(|s| parse_f64_cell(s)));
+                    for (s_idx, &yc) in valid_y_cols.iter().enumerate() {
+                        if let Some(yv) = local_fields.get(yc).and_then(|s| parse_f64_cell(s)) {
+                            downsamplers[s_idx].1.push(seq_idx, xv, yv);
                         }
                     }
-                    offset += records.len();
-                }
+                    local_fields.clear();
+                    // Retain Vec capacity across rows without retaining any lifetime references!
+                    fields = local_fields
+                        .into_iter()
+                        .map(|_| Cow::Borrowed(""))
+                        .collect();
+                };
+
+                let scanned = match &cached.backing {
+                    CsvBacking::File(path) => {
+                        cached.index.stream_records_from_file(path, rec_start, span, &mut process_line)?
+                    }
+                    CsvBacking::Memory(bytes) => {
+                        cached.index.stream_records_from_bytes(bytes, rec_start, span, &mut process_line)
+                    }
+                };
 
                 let mut any_downsampled = false;
                 let series = downsamplers
@@ -622,7 +700,7 @@ impl DataSource for CsvEngine {
                 Ok(ChartDataResult::Lines {
                     address: req.address.clone(),
                     series,
-                    total_rows_scanned: span,
+                    total_rows_scanned: scanned,
                     downsampled: any_downsampled,
                 })
             }
@@ -636,35 +714,30 @@ impl DataSource for CsvEngine {
                 volume_col,
             } => {
                 let mut agg = StreamingOhlcvDownsampler::new(span, req.target_buckets);
-                let mut offset = start;
-                while offset < end {
-                    let take = (end - offset).min(CHART_SCAN_CHUNK_ROWS);
-                    let records = cached.read_data_records(offset, take)?;
-                    if records.is_empty() {
-                        break;
-                    }
-                    for (local_i, rec) in records.iter().enumerate() {
-                        let row_idx = offset + local_i;
-                        let fields = split_record_fields(rec, delimiter);
-                        let (Some(o), Some(h), Some(l), Some(c)) = (
-                            fields.get(*open_col).and_then(|s| parse_f64_cell(s)),
-                            fields.get(*high_col).and_then(|s| parse_f64_cell(s)),
-                            fields.get(*low_col).and_then(|s| parse_f64_cell(s)),
-                            fields.get(*close_col).and_then(|s| parse_f64_cell(s)),
-                        ) else {
-                            continue;
-                        };
+                let mut fields: Vec<Cow<'_, str>> = Vec::with_capacity(cached.schemas.len());
+                let mut process_line = |seq_idx: usize, rec: &str| {
+                    let row_idx = start + seq_idx;
+                    let mut local_fields: Vec<Cow<'_, str>> =
+                        std::mem::take(&mut fields).into_iter().map(|_| Cow::Borrowed("")).collect();
+                    local_fields.clear();
+                    split_record_fields_cow(rec, delimiter, &mut local_fields);
+                    if let (Some(o), Some(h), Some(l), Some(c)) = (
+                        local_fields.get(*open_col).and_then(|s| parse_f64_cell(s)),
+                        local_fields.get(*high_col).and_then(|s| parse_f64_cell(s)),
+                        local_fields.get(*low_col).and_then(|s| parse_f64_cell(s)),
+                        local_fields.get(*close_col).and_then(|s| parse_f64_cell(s)),
+                    ) {
                         let ts_raw = time_col.and_then(|tc| {
-                            fields.get(tc).and_then(|s| {
+                            local_fields.get(tc).and_then(|s| {
                                 parse_i64_cell(s)
                                     .or_else(|| parse_f64_cell(s).map(|v| v.round() as i64))
                             })
                         });
                         let vol = volume_col
-                            .and_then(|vc| fields.get(vc).and_then(|s| parse_f64_cell(s)));
+                            .and_then(|vc| local_fields.get(vc).and_then(|s| parse_f64_cell(s)));
 
                         agg.push(
-                            row_idx - start,
+                            seq_idx,
                             OhlcvBar {
                                 source_row_start: row_idx,
                                 source_row_end: row_idx,
@@ -677,18 +750,85 @@ impl DataSource for CsvEngine {
                             },
                         );
                     }
-                    offset += records.len();
-                }
+                    local_fields.clear();
+                    fields = local_fields
+                        .into_iter()
+                        .map(|_| Cow::Borrowed(""))
+                        .collect();
+                };
+
+                let scanned = match &cached.backing {
+                    CsvBacking::File(path) => {
+                        cached.index.stream_records_from_file(path, rec_start, span, &mut process_line)?
+                    }
+                    CsvBacking::Memory(bytes) => {
+                        cached.index.stream_records_from_bytes(bytes, rec_start, span, &mut process_line)
+                    }
+                };
 
                 let (downsampled, bars) = agg.finish();
                 Ok(ChartDataResult::Candles {
                     address: req.address.clone(),
                     bars,
-                    total_rows_scanned: span,
+                    total_rows_scanned: scanned,
                     downsampled,
                 })
             }
         }
+    }
+
+    fn finalize_background_index(
+        &self,
+        address: &DatasetAddress,
+    ) -> QpeekResult<Option<(usize, FileStamp, Option<String>)>> {
+        let override_spec = address.csv_override.unwrap_or_default();
+        let key = CsvCacheKey {
+            path: address.file_path.clone(),
+            override_spec,
+        };
+        let existing = {
+            let guard = self.cache.lock().unwrap();
+            guard.get(&key).cloned()
+        };
+        let Some(cached) = existing else {
+            return Ok(None);
+        };
+        if !cached.index.is_partial {
+            return Ok(None);
+        }
+        let CsvBacking::File(ref file_path) = cached.backing else {
+            return Ok(None);
+        };
+        let cur_stamp = FileStamp::capture(file_path)?;
+        if cur_stamp != cached.stamp {
+            evict_file_leases(Some(file_path));
+        }
+        let full_index = cached.index.refresh_from_file(file_path)?;
+        let updated = Arc::new(CachedCsv {
+            stamp: cur_stamp,
+            compression: cached.compression,
+            dialect: cached.dialect,
+            index: full_index,
+            schemas: cached.schemas.clone(),
+            backing: CsvBacking::File(file_path.clone()),
+        });
+        let exact_rows = updated.data_row_count();
+        let summary = Some(updated.storage_summary());
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if !cache
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cached))
+            {
+                return Ok(None);
+            }
+            let mut lru = self.lru.lock().unwrap();
+            lru.retain(|k| k != &key);
+            lru.push(key.clone());
+            cache.insert(key.clone(), updated);
+            Self::sync_path_global_budget(&cache, &key.path);
+        }
+        Ok(Some((exact_rows, cur_stamp, summary)))
     }
 
     fn invalidate_cache(&self, path: Option<&Path>) {
@@ -704,7 +844,7 @@ impl DataSource for CsvEngine {
                     .collect();
                 for (k, v) in removed {
                     cache.remove(&k);
-                    if target.exists() && matches!(v.backing, CsvBacking::File(_)) {
+                    if target.exists() && matches!(v.backing, CsvBacking::File(_)) && !v.index.is_partial {
                         if prev.len() >= MAX_PREV_INDICES {
                             if let Some(evict_k) = prev.keys().next().cloned() {
                                 prev.remove(&evict_k);
@@ -716,17 +856,37 @@ impl DataSource for CsvEngine {
                     }
                 }
                 lru.retain(|k| k.path != target);
+                global_cache_remove(FileFormat::Csv, Some(target));
             }
             None => {
                 for (k, v) in cache.drain() {
-                    if k.path.exists() && matches!(v.backing, CsvBacking::File(_)) {
+                    if k.path.exists() && matches!(v.backing, CsvBacking::File(_)) && !v.index.is_partial {
                         if prev.len() < MAX_PREV_INDICES {
                             prev.insert(k, v.index.clone());
                         }
                     }
                 }
                 lru.clear();
+                global_cache_remove(FileFormat::Csv, None);
             }
         }
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        let mut cache = self.cache.lock().unwrap();
+        let mut lru = self.lru.lock().unwrap();
+        let mut prev = self.prev_indices.lock().unwrap();
+        let victims: Vec<CsvCacheKey> = cache
+            .keys()
+            .filter(|k| k.path.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for k in victims {
+            cache.remove(&k);
+            prev.remove(&k);
+            global_cache_remove(FileFormat::Csv, Some(&k.path));
+        }
+        lru.retain(|k| !k.path.starts_with(dir_prefix));
+        prev.retain(|k, _| !k.path.starts_with(dir_prefix));
     }
 }

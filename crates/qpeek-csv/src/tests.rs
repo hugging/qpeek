@@ -389,3 +389,40 @@ fn handles_dirty_rows_compressed_gz_zst_and_chart_minmax_downsampling() {
     assert_eq!(slice.row_count, 5);
     assert_eq!(slice.columns[1].cell_at(2), CellRef::Str("停牌"));
 }
+
+#[test]
+fn prefix_sparse_index_respects_limit_and_refreshes_exact_count() {
+    use crate::index::SparseLineIndex;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("prefix_test.csv");
+    {
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "id,symbol,price").unwrap();
+        for i in 0..2000usize {
+            writeln!(f, "{i},IF2612,{:.2}", 3500.0 + i as f64 * 0.25).unwrap();
+        }
+    }
+    let file_len = fs::metadata(&path).unwrap().len();
+    assert!(file_len > 8192);
+
+    // Scan only an 8 KiB prefix; must stop at 8 KiB (not EOF!) and extrapolate accurately.
+    let prefix =
+        SparseLineIndex::build_prefix_from_file(&path, 0, 8192, CsvEncodingChoice::Utf8, true)
+            .unwrap();
+    assert!(prefix.is_partial);
+    assert_eq!(prefix.indexed_bytes, 8192);
+    assert!(prefix.total_records < 2001);
+    assert!(
+        (1500..=2600).contains(&prefix.estimated_total_records),
+        "extrapolated rows {} out of expected range for 2001-record file",
+        prefix.estimated_total_records
+    );
+
+    // Finalizing via `refresh_from_file` must yield exact 2,001 records (header + 2,000 rows), never doubled!
+    let full = prefix.refresh_from_file(&path).unwrap();
+    assert!(!full.is_partial);
+    assert_eq!(full.indexed_bytes, file_len);
+    assert_eq!(full.total_records, 2001);
+    assert_eq!(full.effective_total_records(), 2001);
+}

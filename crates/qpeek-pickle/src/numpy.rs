@@ -1,13 +1,12 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use qpeek_core::{
-    open_shared_readonly, ColumnData, LogicalType, QpeekError, QpeekResult, Slice3DSpec,
-    TimestampEncoding,
+    open_leased_readonly, ColumnData, CompactStringBuilder, LogicalType, QpeekError, QpeekResult,
+    Slice3DSpec, TimestampEncoding,
 };
 
 use crate::vm::VmVal;
@@ -36,12 +35,10 @@ impl FileByteRange {
             return Ok(Vec::new());
         }
         let actual_len = read_len.min(self.len - rel_offset);
-        let mut file = open_shared_readonly(&self.path)?;
-        file.seek(SeekFrom::Start(self.offset.saturating_add(rel_offset as u64)))
-            .map_err(|e| QpeekError::io(self.path.as_ref(), e))?;
+        let file = open_leased_readonly(&self.path)?;
         let mut buf = vec![0u8; actual_len];
-        file.read_exact(&mut buf)
-            .map_err(|e| QpeekError::io(self.path.as_ref(), e))?;
+        file.read_exact_at(self.offset.saturating_add(rel_offset as u64), &mut buf)
+            .map_err(|source| QpeekError::io(self.path.as_ref(), source))?;
         drop(file);
         Ok(buf)
     }
@@ -121,6 +118,11 @@ impl FileRangeLru {
             }
         }
     }
+    fn invalidate_prefix(&mut self, dir_prefix: &Path) {
+        self.order.retain(|k| !k.0.starts_with(dir_prefix));
+        self.map.retain(|k, _| !k.0.starts_with(dir_prefix));
+        self.total_bytes = self.map.values().map(|v| v.len()).sum();
+    }
 }
 
 fn file_range_cache() -> &'static Mutex<FileRangeLru> {
@@ -132,6 +134,12 @@ fn file_range_cache() -> &'static Mutex<FileRangeLru> {
 pub fn invalidate_file_range_cache(path: Option<&Path>) {
     if let Ok(mut guard) = file_range_cache().lock() {
         guard.invalidate(path);
+    }
+}
+
+pub fn invalidate_file_range_cache_prefix(dir_prefix: &Path) {
+    if let Ok(mut guard) = file_range_cache().lock() {
+        guard.invalidate_prefix(dir_prefix);
     }
 }
 
@@ -279,16 +287,16 @@ fn parse_datetime64_unit(s: &str) -> TimestampEncoding {
         if let Some(end) = s[start + 1..].find(']') {
             let unit = &s[start + 1..start + 1 + end];
             return match unit {
-                "s" => TimestampEncoding::EpochSec,
-                "ms" => TimestampEncoding::EpochMillis,
-                "us" => TimestampEncoding::EpochMicros,
-                "ns" => TimestampEncoding::EpochNanos,
+                "s" => TimestampEncoding::CivilSec,
+                "ms" => TimestampEncoding::CivilMillis,
+                "us" => TimestampEncoding::CivilMicros,
+                "ns" => TimestampEncoding::CivilNanos,
                 "D" => TimestampEncoding::EpochDays,
-                _ => TimestampEncoding::EpochNanos,
+                _ => TimestampEncoding::CivilNanos,
             };
         }
     }
-    TimestampEncoding::EpochNanos
+    TimestampEncoding::CivilNanos
 }
 
 #[derive(Debug, Clone)]
@@ -342,14 +350,19 @@ impl SimpleScalar {
 }
 
 fn format_pandas_timestamp_obj(obj: &crate::vm::PyObjectInstance) -> Option<String> {
-    // `pandas._libs.tslibs.timestamps._unpickle_timestamp(value, freq, tz)` -> args[0] is int64!
+    // `pandas._libs.tslibs.timestamps._unpickle_timestamp(value, freq, tz, [reso])` -> args[0] is int64!
     let val = obj.args.first()?.as_i64()?;
-    // Pandas 2.x/3.0 `_unpickle_timestamp` 4th arg `reso` (NPY_DATETIMEUNIT: 6=s, 7=ms, 8=us, 9=ns, 10=ps...)
-    let enc = match obj.args.get(3).and_then(VmVal::as_i64) {
-        Some(6) => TimestampEncoding::EpochSec,
-        Some(7) => TimestampEncoding::EpochMillis,
-        Some(8) => TimestampEncoding::EpochMicros,
-        _ => TimestampEncoding::EpochNanos,
+    let has_tz = !matches!(obj.args.get(2), None | Some(VmVal::None));
+    // Pandas 2.x/3.0 `_unpickle_timestamp` 4th arg `reso` (NPY_DATETIMEUNIT: 6=s, 7=ms, 8=us, 9=ns)
+    let enc = match (has_tz, obj.args.get(3).and_then(VmVal::as_i64)) {
+        (true, Some(6)) => TimestampEncoding::EpochSec,
+        (true, Some(7)) => TimestampEncoding::EpochMillis,
+        (true, Some(8)) => TimestampEncoding::EpochMicros,
+        (true, _) => TimestampEncoding::EpochNanos,
+        (false, Some(6)) => TimestampEncoding::CivilSec,
+        (false, Some(7)) => TimestampEncoding::CivilMillis,
+        (false, Some(8)) => TimestampEncoding::CivilMicros,
+        (false, _) => TimestampEncoding::CivilNanos,
     };
     Some(qpeek_core::format_timestamp_i64(
         val,
@@ -610,20 +623,19 @@ impl NumpyArrayState {
                     }
                     return ColumnData::Nulls(count);
                 }
-                // Extreme scattered strided read across > 32 MB: gather element-by-element via single handle
-                let Ok(mut file) = open_shared_readonly(&range.path) else {
+                // Extreme scattered strided read across > 32 MB: gather element-by-element via leased handle
+                let Ok(file) = open_leased_readonly(&range.path) else {
                     return ColumnData::Nulls(count);
                 };
                 let mut packed = vec![0u8; count * elsize];
                 let mut rel_offsets = Vec::with_capacity(count);
                 for (pos, &idx) in indices.iter().enumerate() {
                     let b = idx.saturating_mul(elsize);
-                    if b + elsize <= range.len
-                        && file
-                            .seek(SeekFrom::Start(range.offset + b as u64))
-                            .is_ok()
-                    {
-                        let _ = file.read_exact(&mut packed[pos * elsize..(pos + 1) * elsize]);
+                    if b + elsize <= range.len {
+                        let _ = file.read_exact_at(
+                            range.offset + b as u64,
+                            &mut packed[pos * elsize..(pos + 1) * elsize],
+                        );
                     }
                     rel_offsets.push(pos * elsize);
                 }
@@ -902,17 +914,13 @@ fn decode_at_byte_offsets(
             }
         }
         NumpyScalarKind::Unicode(byte_len) => {
-            let values = byte_offsets
-                .iter()
-                .map(|&p| {
-                    let slice = raw.get(p..p + byte_len).unwrap_or(&[]);
-                    decode_ucs4_slice(slice, be)
-                })
-                .collect();
-            ColumnData::Strings {
-                values,
-                validity: None,
+            let mut builder = CompactStringBuilder::with_capacity(n, n * (byte_len / 4).min(32));
+            for &p in byte_offsets {
+                let slice = raw.get(p..p + byte_len).unwrap_or(&[]);
+                let decoded = decode_ucs4_slice(slice, be);
+                builder.push_str(&decoded);
             }
+            builder.finish()
         }
         NumpyScalarKind::Object => ColumnData::Nulls(n),
     }
@@ -1041,11 +1049,11 @@ pub fn apply_numpy_dtype_build(dtype: &mut NumpyDtypeState, state: &VmVal) {
         if let Some(unit_str) = unit_opt.as_ref().and_then(VmVal::as_str) {
             if matches!(dtype.kind, NumpyScalarKind::Datetime64(_)) {
                 let enc = match unit_str {
-                    "s" => TimestampEncoding::EpochSec,
-                    "ms" => TimestampEncoding::EpochMillis,
-                    "us" => TimestampEncoding::EpochMicros,
+                    "s" => TimestampEncoding::CivilSec,
+                    "ms" => TimestampEncoding::CivilMillis,
+                    "us" => TimestampEncoding::CivilMicros,
                     "D" => TimestampEncoding::EpochDays,
-                    _ => TimestampEncoding::EpochNanos,
+                    _ => TimestampEncoding::CivilNanos,
                 };
                 dtype.kind = NumpyScalarKind::Datetime64(enc);
                 dtype.raw_descr = format!("datetime64[{unit_str}]");

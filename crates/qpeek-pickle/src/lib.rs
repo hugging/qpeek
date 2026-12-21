@@ -8,19 +8,20 @@ mod vm;
 pub use npy::NumpyEngine;
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use flate2::read::GzDecoder;
 use qpeek_core::{
-    detect_supported_file, open_shared_readonly, ChartDataResult, ChartSeriesKind,
-    ChartSeriesRequest, CompressionKind, DataSource, DatasetAddress, DatasetMeta, FileFormat,
-    FileStamp, OhlcvBar, QpeekError, QpeekResult, Slice3DSpec, SliceRequest,
-    StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode, TreeNodeKind,
+    clean_file_stem, detect_supported_file_fast, evict_file_leases, global_cache_record,
+    global_cache_remove, global_cache_touch, open_shared_readonly, read_decoded_stream_unlocked,
+    ChartDataResult, ChartSeriesKind, ChartSeriesRequest, CompressionKind, DataSource,
+    DatasetAddress, DatasetMeta, FileFormat, FileStamp, OhlcvBar, QpeekError, QpeekResult,
+    Slice3DSpec, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice,
+    TreeNode, TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
-use crate::numpy::invalidate_file_range_cache;
+use crate::numpy::{invalidate_file_range_cache, invalidate_file_range_cache_prefix};
 use crate::pandas::{PickleEntry, PickleTable};
 use crate::vm::PickleVm;
 
@@ -48,10 +49,12 @@ impl DocLruCache {
         if doc.stamp != stamp {
             self.entries.remove(path);
             self.order.retain(|p| p != path);
+            global_cache_remove(FileFormat::Pickle, Some(path));
             return None;
         }
         self.order.retain(|p| p != path);
         self.order.push_back(path.to_path_buf());
+        global_cache_touch(FileFormat::Pickle, path);
         Some(doc)
     }
 
@@ -68,9 +71,11 @@ impl DocLruCache {
             if let Some(evict) = self.order.pop_front() {
                 if let Some(old) = self.entries.remove(&evict) {
                     total_bytes = total_bytes.saturating_sub(old.approx_ram_bytes);
+                    global_cache_remove(FileFormat::Pickle, Some(&evict));
                 }
             }
         }
+        global_cache_record(FileFormat::Pickle, &path, incoming_bytes);
         self.order.push_back(path.clone());
         self.entries.insert(path, doc);
     }
@@ -80,11 +85,27 @@ impl DocLruCache {
             Some(p) => {
                 self.entries.remove(p);
                 self.order.retain(|item| item != p);
+                global_cache_remove(FileFormat::Pickle, Some(p));
             }
             None => {
                 self.entries.clear();
                 self.order.clear();
+                global_cache_remove(FileFormat::Pickle, None);
             }
+        }
+    }
+
+    fn invalidate_prefix(&mut self, dir_prefix: &Path) {
+        let victims: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(dir_prefix))
+            .cloned()
+            .collect();
+        for v in victims {
+            self.entries.remove(&v);
+            self.order.retain(|item| item != &v);
+            global_cache_remove(FileFormat::Pickle, Some(&v));
         }
     }
 }
@@ -132,13 +153,10 @@ impl PickleEngine {
                 return Ok(cached);
             }
         }
+        evict_file_leases(Some(path));
+        invalidate_file_range_cache(Some(path));
 
-        let root_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.trim_end_matches(".pkl").trim_end_matches(".pickle"))
-            .unwrap_or("root")
-            .to_string();
+        let root_name = clean_file_stem(path).to_string();
 
         let detected_comp = detect_effective_compression(path)?;
         let (stamp, compression_label, uncompressed_bytes, root) =
@@ -186,7 +204,7 @@ impl PickleEngine {
 /// Peeks extension + first 4 magic bytes via `open_shared_readonly` (immediately releasing the handle)
 /// to distinguish raw uncompressed `.pkl` files from `.gz` / `.zst` compressed streams.
 fn detect_effective_compression(path: &Path) -> QpeekResult<CompressionKind> {
-    let ext_comp = detect_supported_file(path)
+    let ext_comp = detect_supported_file_fast(path)
         .map(|d| d.compression)
         .unwrap_or(CompressionKind::None);
     if ext_comp != CompressionKind::None {
@@ -214,37 +232,27 @@ fn read_and_decompress_unlocked(
     path: &Path,
     detected_comp: CompressionKind,
 ) -> QpeekResult<(FileStamp, &'static str, Vec<u8>)> {
-    let file = open_shared_readonly(path)?;
-    let meta = file.metadata().map_err(|e| QpeekError::io(path, e))?;
-    let stamp = FileStamp::from_metadata(&meta);
-    let reader = BufReader::with_capacity(256 * 1024, file);
-
-    let init_cap = (meta.len() as usize).min(64 * 1024 * 1024);
-    let mut out = Vec::with_capacity(init_cap);
-
-    let comp_label = match detected_comp {
+    match detected_comp {
         CompressionKind::None => {
-            let mut r = reader;
-            r.read_to_end(&mut out).map_err(|e| QpeekError::io(path, e))?;
-            "Uncompressed"
+            let (stamp, out) = qpeek_core::read_bytes_unlocked(path)?;
+            Ok((stamp, "Uncompressed", out))
         }
         CompressionKind::Gzip => {
-            let mut gz = GzDecoder::new(reader);
-            gz.read_to_end(&mut out)
-                .map_err(|e| QpeekError::engine("Pickle", format!("Gzip decompress failed: {e}")))?;
-            "Gzip (.gz)"
+            let (stamp, out) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    Ok(flate2::bufread::MultiGzDecoder::new(reader))
+                })?;
+            Ok((stamp, "Gzip (.gz)", out))
         }
         CompressionKind::Zstd => {
-            let mut zst = zstd::stream::read::Decoder::new(reader)
-                .map_err(|e| QpeekError::engine("Pickle", format!("Zstd init failed: {e}")))?;
-            zst.read_to_end(&mut out)
-                .map_err(|e| QpeekError::engine("Pickle", format!("Zstd decompress failed: {e}")))?;
-            "Zstandard (.zst)"
+            let (stamp, out) =
+                read_decoded_stream_unlocked(path, DEFAULT_MAX_DECOMPRESSED_BYTES, |reader| {
+                    zstd::stream::read::Decoder::with_buffer(reader)
+                        .map_err(|e| QpeekError::engine("Pickle", format!("Zstd init failed: {e}")))
+                })?;
+            Ok((stamp, "Zstandard (.zst)", out))
         }
-    };
-    // `reader` (and the underlying OS `File`) is dropped right here!
-
-    Ok((stamp, comp_label, out))
+    }
 }
 
 fn encode_path_segment(seg: &str) -> String {
@@ -636,5 +644,12 @@ impl DataSource for PickleEngine {
             guard.invalidate(path);
         }
         invalidate_file_range_cache(path);
+    }
+
+    fn invalidate_cache_prefix(&self, dir_prefix: &Path) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.invalidate_prefix(dir_prefix);
+        }
+        invalidate_file_range_cache_prefix(dir_prefix);
     }
 }

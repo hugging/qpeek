@@ -345,7 +345,7 @@ fn numpy_1x_and_2x_fortran_3d_unicode_datetime64_nat_and_protocol5_frombuffer() 
     let t2 = e2.resolve_table(None).expect("ts table");
     assert_eq!(
         t2.schemas[0].inferred_timestamp,
-        Some(TimestampEncoding::EpochMillis)
+        Some(TimestampEncoding::CivilMillis)
     );
     let c2 = t2.columns[0].slice(0, 2);
     assert_eq!(c2.cell_at(0), CellRef::Int64(1_796_367_570_500));
@@ -571,7 +571,7 @@ fn pandas_dataframe_multiindex_fortran_block_categorical_arrow_string_and_masked
 
     assert_eq!(
         tbl.columns[0].slice(0, 3).cell_at(0),
-        CellRef::Str("2026-12-04 14:59:30")
+        CellRef::Str("2026-12-04 06:59:30")
     );
     assert_eq!(tbl.columns[1].slice(0, 3).cell_at(0), CellRef::Str("rb2505"));
     assert_eq!(tbl.columns[1].slice(0, 3).cell_at(2), CellRef::Null);

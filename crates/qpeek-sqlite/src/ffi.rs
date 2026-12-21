@@ -152,6 +152,11 @@ pub struct SqliteConn {
     raw: *mut sqlite3,
 }
 
+// SAFETY: Every `SqliteConn` is opened with `SQLITE_OPEN_NOMUTEX` (SQLite Multi-thread mode),
+// which allows a `sqlite3*` handle to be moved across OS threads safely as long as no two threads
+// access the same `SqliteConn` concurrently (enforced by `&self` single-owner checkout semantics).
+unsafe impl Send for SqliteConn {}
+
 impl Drop for SqliteConn {
     fn drop(&mut self) {
         if !self.raw.is_null() {

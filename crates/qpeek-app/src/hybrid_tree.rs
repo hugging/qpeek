@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use qpeek_core::{
-    badge_for_path, detect_supported_file, DatasetAddress, FileFormat, TreeNode, TreeNodeKind,
+    badge_for_path, detect_supported_file_fast, DatasetAddress, FileFormat, TreeNode, TreeNodeKind,
 };
 
 /// Flattened visible row in the left-hand hybrid navigation tree.
@@ -20,8 +20,11 @@ pub struct FlatTreeRow {
 }
 
 /// Inserts a top-level workspace directory or supported data file into `roots`, avoiding duplicates.
+/// Uses a single `fs::metadata` stat and pure extension classification (`detect_supported_file_fast`,
+/// 0 file opens on the UI thread so SMB `.db` files never stall the UI!).
 pub fn upsert_root_path(roots: &mut Vec<TreeNode>, path: PathBuf) -> Option<String> {
-    if path.is_dir() {
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.is_dir() {
         let id = format!("dir:{}", path.display());
         if roots.iter().any(|n| n.id == id) {
             return Some(id);
@@ -42,8 +45,8 @@ pub fn upsert_root_path(roots: &mut Vec<TreeNode>, path: PathBuf) -> Option<Stri
         return Some(id);
     }
 
-    if path.is_file() {
-        let detected = detect_supported_file(&path)?;
+    if meta.is_file() {
+        let detected = detect_supported_file_fast(&path)?;
         let id = format!("file:{}", path.display());
         if roots.iter().any(|n| n.id == id) {
             return Some(id);
@@ -53,7 +56,7 @@ pub fn upsert_root_path(roots: &mut Vec<TreeNode>, path: PathBuf) -> Option<Stri
             .and_then(|s| s.to_str())
             .map(ToString::to_string)
             .unwrap_or_else(|| path.display().to_string());
-        let size_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let size_bytes = meta.len();
         let badge = Some(badge_for_path(&path, detected));
         roots.push(TreeNode {
             id: id.clone(),
@@ -112,6 +115,53 @@ pub fn set_file_children(
         }
     }
     updated
+}
+
+/// Recursively locates all group nodes matching `node_id` and populates their lazy-loaded `children`.
+pub fn set_group_children(nodes: &mut [TreeNode], node_id: &str, children: Vec<TreeNode>) -> bool {
+    let mut updated = false;
+    for node in nodes.iter_mut() {
+        if node.id == node_id {
+            let count = children.len();
+            node.expandable = count > 0;
+            node.badge = Some(format!("({count})"));
+            if let TreeNodeKind::Group { child_count, .. } = &mut node.kind {
+                *child_count = Some(count);
+            }
+            node.children = Some(children.clone());
+            updated = true;
+        }
+        if let Some(sub) = node.children.as_mut() {
+            if set_group_children(sub, node_id, children.clone()) {
+                updated = true;
+            }
+        }
+    }
+    updated
+}
+
+/// Checks whether `target_file` is still present anywhere in the workspace navigation tree.
+pub fn contains_file_path(nodes: &[TreeNode], target_file: &Path) -> bool {
+    for node in nodes {
+        match &node.kind {
+            TreeNodeKind::File { path, .. } if path == target_file => return true,
+            TreeNodeKind::Directory { path } if target_file.starts_with(path) => return true,
+            TreeNodeKind::Group { address, .. }
+            | TreeNodeKind::Dataset { address, .. }
+            | TreeNodeKind::ScalarPreview { address, .. }
+                if address.file_path == target_file =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(sub) = node.children.as_deref() {
+            if contains_file_path(sub, target_file) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Finds a node by `id` in the tree.
