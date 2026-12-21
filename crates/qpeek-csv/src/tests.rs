@@ -426,3 +426,59 @@ fn prefix_sparse_index_respects_limit_and_refreshes_exact_count() {
     assert_eq!(full.total_records, 2001);
     assert_eq!(full.effective_total_records(), 2001);
 }
+
+#[test]
+fn reads_cffex_l2_log_and_plots_string_micros_time_column_as_chart_x_axis() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cffex_l2-20240531.log");
+    fs::write(
+        &path,
+        concat!(
+            "HO2406-C-1950,09:29:00,100,535.400000,0,0.000000,48.000000,500.000000,1,534.800000,1,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,09:29:08:694:595,09:29:08,694595\n",
+            "HO2406-C-2000,09:29:00,100,474.800000,0,0.000000,41.000000,452.800000,1,481.800000,1,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,09:29:08:694:632,09:29:08,694632\n",
+            "HO2406-C-2050,09:29:00,100,448.000000,0,0.000000,50.000000,403.000000,1,432.000000,1,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,0.000000,0,09:29:08:694:642,09:29:08,694642\n"
+        ),
+    )
+    .unwrap();
+
+    let engine = CsvEngine::new();
+    let addr = DatasetAddress::new(&path, FileFormat::Csv, "/");
+    let meta = engine.inspect_dataset_meta(&addr).unwrap();
+    assert_eq!(meta.row_count, 3);
+    assert_eq!(meta.col_count, 30);
+    assert!(!meta.csv_info.unwrap().has_header);
+
+    // col_1 (`09:29:00`), col_27 (`09:29:08:694:595`), col_28 (`09:29:08`) are inferred as TimeOfDayMicros
+    assert_eq!(meta.columns[1].inferred_timestamp, Some(TimestampEncoding::TimeOfDayMicros));
+    assert_eq!(meta.columns[1].raw_type, "time(s)");
+    assert_eq!(meta.columns[27].inferred_timestamp, Some(TimestampEncoding::TimeOfDayMicros));
+    assert_eq!(meta.columns[27].raw_type, "time(us)");
+    assert!(!meta.columns[27].frozen_by_default);
+
+    // Chart Line mode with `x_col: Some(27)` extracts exact microsecond X coordinates!
+    let chart = engine
+        .read_chart_series(&ChartSeriesRequest {
+            address: addr,
+            row_start: 0,
+            row_end: None,
+            target_buckets: 100,
+            kind: ChartSeriesKind::Line {
+                x_col: Some(27),
+                y_cols: vec![3],
+            },
+        })
+        .unwrap();
+    match chart {
+        ChartDataResult::Lines { series, .. } => {
+            assert_eq!(series.len(), 1);
+            let pts = &series[0].1;
+            assert_eq!(pts.len(), 3);
+            let expected_x0 = ((9_i64 * 3600 + 29 * 60 + 8) * 1_000_000 + 694_595) as f64;
+            let expected_x1 = ((9_i64 * 3600 + 29 * 60 + 8) * 1_000_000 + 694_632) as f64;
+            assert!((pts[0].x - expected_x0).abs() < 1e-3);
+            assert!((pts[1].x - expected_x1).abs() < 1e-3);
+            assert!((pts[0].y - 535.4).abs() < 1e-6);
+        }
+        _ => panic!("expected Line chart result"),
+    }
+}

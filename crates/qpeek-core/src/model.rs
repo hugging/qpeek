@@ -739,8 +739,8 @@ impl ColumnData {
         }
     }
 
-    /// Extracts numeric values as `Vec<f64>` (invalid/null/non-numeric entries become `f64::NAN`)
-    /// for chart rendering and MinMax downsampling.
+    /// Extracts numeric values as `Vec<f64>` (invalid/null/non-numeric entries become `f64::NAN`,
+    /// while string time/datetime literals parse into their numeric timestamp scale) for chart rendering.
     pub fn to_f64_vec(&self) -> Vec<f64> {
         let n = self.len();
         let mut out = Vec::with_capacity(n);
@@ -757,14 +757,17 @@ impl ColumnData {
                         0.0
                     }
                 }
-                CellRef::Null | CellRef::Str(_) | CellRef::Bytes(_) => f64::NAN,
+                CellRef::Str(s) => {
+                    crate::format::parse_any_timestamp_str(s).map_or(f64::NAN, |(_, v, _)| v as f64)
+                }
+                CellRef::Null | CellRef::Bytes(_) => f64::NAN,
             };
             out.push(v);
         }
         out
     }
 
-    /// Extracts optional `i64` values (e.g. timestamps) for OHLCV bar construction.
+    /// Extracts optional `i64` values (e.g. timestamps, including string time literals) for OHLCV bar construction.
     pub fn to_opt_i64_vec(&self) -> Vec<Option<i64>> {
         let n = self.len();
         let mut out = Vec::with_capacity(n);
@@ -773,6 +776,7 @@ impl ColumnData {
                 CellRef::Int64(v) => Some(v),
                 CellRef::UInt64(v) => i64::try_from(v).ok(),
                 CellRef::Float64(v) if v.is_finite() => Some(v as i64),
+                CellRef::Str(s) => crate::format::parse_any_timestamp_str(s).map(|(_, v, _)| v),
                 _ => None,
             };
             out.push(v);

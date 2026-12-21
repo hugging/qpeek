@@ -82,8 +82,8 @@ pub const ASSOC_GROUPS: &[FormatAssocGroup] = &[
     },
     FormatAssocGroup {
         id: "csv",
-        label: "CSV / TSV / TXT",
-        extensions: &[".csv", ".tsv", ".txt"],
+        label: "CSV / TSV / TXT / LOG",
+        extensions: &[".csv", ".tsv", ".txt", ".log"],
         recommended_default: false,
         note: "Opt-in (preserves Excel / editor defaults)",
     },

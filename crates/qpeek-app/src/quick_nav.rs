@@ -213,17 +213,24 @@ pub fn parse_jump_query(input: &str, total_rows: usize, has_time_col: bool) -> O
 
 /// Finds the primary timestamp column in `meta` (for `Ctrl+G` jump-by-time).
 pub fn find_primary_time_column(meta: &DatasetMeta) -> Option<(usize, ColumnSchema)> {
-    // 1. Strongly inferred timestamp or native Arrow/NumPy Timestamp/Date column
+    // 1. Prefer full datetime or sub-second inferred timestamp columns (e.g. `col_27` `time(us)`)
     if let Some(col) = meta.columns.iter().find(|c| {
-        c.inferred_timestamp.is_some()
-            || matches!(
-                c.logical_type,
-                LogicalType::TimestampNs { .. } | LogicalType::Date32
-            )
+        matches!(
+            c.logical_type,
+            LogicalType::TimestampNs { .. } | LogicalType::Date32
+        ) || matches!(
+            c.inferred_timestamp,
+            Some(ts) if ts != qpeek_core::TimestampEncoding::TimeOfDayMicros
+        ) || (c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::TimeOfDayMicros)
+            && (c.raw_type.contains("us") || c.raw_type.contains("ms")))
     }) {
         return Some((col.index, col.clone()));
     }
-    // 2. Fallback: column name hint (e.g. string ISO timestamp column)
+    // 2. Any remaining inferred timestamp (e.g. second-level `time(s)`)
+    if let Some(col) = meta.columns.iter().find(|c| c.inferred_timestamp.is_some()) {
+        return Some((col.index, col.clone()));
+    }
+    // 3. Fallback: column name hint (e.g. string ISO timestamp column)
     meta.columns
         .iter()
         .find(|c| {

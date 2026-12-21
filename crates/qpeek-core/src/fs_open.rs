@@ -76,6 +76,7 @@ impl FileFormat {
         match (self, stem.rsplit_once('.').map(|(_, ext)| ext)) {
             (Self::Csv, Some("txt")) => "TXT",
             (Self::Csv, Some("tsv")) => "TSV",
+            (Self::Csv, Some("log")) => "LOG",
             (Self::Csv, _) => "CSV",
             (Self::Arrow, Some("feather" | "ftr")) => "FTR",
             (Self::Arrow, Some("ipc")) => "IPC",
@@ -206,7 +207,7 @@ pub fn detect_supported_file_fast(path: &Path) -> Option<DetectedFileKind> {
 
     let (_, ext) = stem_after_comp.rsplit_once('.')?;
     let format = match ext {
-        "csv" | "tsv" | "txt" => FileFormat::Csv,
+        "csv" | "tsv" | "txt" | "log" => FileFormat::Csv,
         "json" | "jsonl" | "ndjson" => FileFormat::Json,
         "parquet" | "parq" | "pq" => FileFormat::Parquet,
         "arrow" | "arrows" | "feather" | "ipc" | "ftr" => FileFormat::Arrow,
@@ -1067,6 +1068,30 @@ mod tests {
                 format: FileFormat::Dsb,
                 compression: CompressionKind::None
             })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("cffex_l2-20240531.log")),
+            Some(DetectedFileKind {
+                format: FileFormat::Csv,
+                compression: CompressionKind::None
+            })
+        );
+        assert_eq!(
+            detect_supported_file(Path::new("cffex_l2-20240531.log.gz")),
+            Some(DetectedFileKind {
+                format: FileFormat::Csv,
+                compression: CompressionKind::Gzip
+            })
+        );
+        assert_eq!(
+            badge_for_path(
+                Path::new("cffex_l2-20240531.log"),
+                DetectedFileKind {
+                    format: FileFormat::Csv,
+                    compression: CompressionKind::None
+                }
+            ),
+            "LOG"
         );
         assert_eq!(detect_supported_file(Path::new("bare.gz")), None);
         assert_eq!(detect_supported_file(Path::new("readme.md")), None);

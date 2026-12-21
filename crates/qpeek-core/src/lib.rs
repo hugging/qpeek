@@ -11,10 +11,12 @@ pub use downsample::{
 };
 pub use error::{QpeekError, QpeekResult};
 pub use format::{
-    decode_bytes_utf8_or_gbk, detect_timestamp_encoding, format_cell, format_f32_value,
-    format_f64_value, format_slice_as_tsv, format_timestamp_i64, has_non_time_column_hint,
-    has_symbol_column_hint, has_time_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, truncate_utf8_preview, DisplayTimezone, FormatOptions,
+    days_from_civil, decode_bytes_utf8_or_gbk, detect_timestamp_encoding, format_cell,
+    format_f32_value, format_f64_value, format_slice_as_tsv, format_timestamp_i64,
+    has_non_time_column_hint, has_symbol_column_hint, has_time_column_hint,
+    infer_column_timestamp_encoding_f64, infer_column_timestamp_encoding_i64,
+    infer_column_timestamp_encoding_str, parse_any_timestamp_str,
+    parse_timestamp_str_with_encoding, truncate_utf8_preview, DisplayTimezone, FormatOptions,
     FormattedCell, TimestampEncoding, ValueBadge,
 };
 pub use fs_open::{

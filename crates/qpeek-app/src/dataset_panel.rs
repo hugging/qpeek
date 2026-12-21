@@ -42,7 +42,6 @@ pub type OnSlice3DChangedCallback = Rc<dyn Fn(DatasetAddress) -> u64>;
 /// One open dataset tab rendered inside the workspace `TabBar`.
 pub struct DatasetTabPanel {
     address: DatasetAddress,
-    is_preview: bool,
     active_view: WorkspaceViewTab,
     format_opts: FormatOptions,
     heatmap: TableHeatmapConfig,
@@ -63,7 +62,6 @@ impl DatasetTabPanel {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         address: DatasetAddress,
-        is_preview: bool,
         format_opts: FormatOptions,
         candle_scheme: CandleColorScheme,
         heatmap: TableHeatmapConfig,
@@ -110,7 +108,6 @@ impl DatasetTabPanel {
 
         Self {
             address,
-            is_preview,
             active_view: WorkspaceViewTab::Table,
             format_opts,
             heatmap,
@@ -179,10 +176,6 @@ impl DatasetTabPanel {
         &self.address
     }
 
-    pub fn is_preview(&self) -> bool {
-        self.is_preview
-    }
-
     pub fn is_externally_modified(&self) -> bool {
         self.externally_modified
     }
@@ -222,36 +215,6 @@ impl DatasetTabPanel {
             .update(cx, |chart, cx| chart.set_address(next_addr.clone(), cx));
         cx.notify();
         next_addr
-    }
-
-    pub fn pin(&mut self, cx: &mut Context<Self>) {
-        if self.is_preview {
-            self.is_preview = false;
-            cx.notify();
-        }
-    }
-
-    pub fn switch_dataset(
-        &mut self,
-        address: DatasetAddress,
-        is_preview: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.address = address.clone();
-        self.is_preview = is_preview;
-        self.meta = None;
-        self.expected_meta_req_id = None;
-        self.error = None;
-        self.loading_meta = true;
-        self.externally_modified = false;
-        self.slice_dropdown_open = false;
-        self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().set_address(address.clone());
-            table.refresh(cx);
-        });
-        self.chart_view
-            .update(cx, |chart, cx| chart.set_address(address, cx));
-        cx.notify();
     }
 
     pub fn set_active_view(&mut self, view: WorkspaceViewTab, cx: &mut Context<Self>) {

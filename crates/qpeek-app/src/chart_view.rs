@@ -139,35 +139,78 @@ pub fn auto_detect_ohlcv(columns: &[ColumnSchema]) -> OhlcvMapping {
     mapping
 }
 
-/// Picks default `(x_col, y_cols)` for Line mode: full timestamp column as X (or Row Index when
-/// date and intraday tick time are split across separate columns), and `close`/`price` as Y.
+/// Picks default `(x_col, y_cols)` for Line mode: full timestamp column as X, or sub-second
+/// intraday time column (e.g. `HH:MM:SS:mmm:uuu` in single-day L2 `.log`) when no separate date
+/// column exists, or Row Index when date and intraday tick time are split across separate columns.
 pub fn default_line_selection(columns: &[ColumnSchema]) -> (Option<usize>, Vec<usize>) {
-    let has_split_tick_time = columns
-        .iter()
-        .any(|c| c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::TimeOfDayMillis9));
+    let has_split_tick_time = columns.iter().any(|c| {
+        matches!(
+            c.inferred_timestamp,
+            Some(
+                qpeek_core::TimestampEncoding::TimeOfDayMillis9
+                    | qpeek_core::TimestampEncoding::TimeOfDayMicros
+            )
+        )
+    });
+    let has_date_only_col = columns.iter().any(|c| {
+        matches!(c.logical_type, LogicalType::Date32)
+            || matches!(
+                c.inferred_timestamp,
+                Some(
+                    qpeek_core::TimestampEncoding::CalendarDate8
+                        | qpeek_core::TimestampEncoding::EpochDays
+                )
+            )
+    });
 
+    // 1. Prefer full datetime columns (Epoch*, Civil*, CalendarMinute12/Second14/Millis17, WtBarMinute)
     let x_col = columns
         .iter()
         .find(|c| {
-            matches!(
-                c.logical_type,
-                LogicalType::TimestampNs { .. } | LogicalType::Date32
-            ) || matches!(
-                c.inferred_timestamp,
-                Some(ts)
-                    if !matches!(
-                        ts,
-                        qpeek_core::TimestampEncoding::CalendarDate8
-                            | qpeek_core::TimestampEncoding::TimeOfDayMillis9
-                    )
-            )
+            matches!(c.logical_type, LogicalType::TimestampNs { .. })
+                || matches!(
+                    c.inferred_timestamp,
+                    Some(ts)
+                        if !matches!(
+                            ts,
+                            qpeek_core::TimestampEncoding::CalendarDate8
+                                | qpeek_core::TimestampEncoding::EpochDays
+                                | qpeek_core::TimestampEncoding::TimeOfDayMillis9
+                                | qpeek_core::TimestampEncoding::TimeOfDayMicros
+                        )
+                )
         })
+        // 2. For single-day intraday tick files (no separate date column), prefer sub-second
+        //    string time-of-day (e.g. CFFEX `col_27` = `09:29:08:694:595`), then second-level time-of-day.
         .or_else(|| {
-            // Only fall back to a date-only column (`YYYYMMDD`) when there is NO intraday tick time column
-            // (e.g. daily bars), avoiding collapsing 30,000 single-day ticks onto one constant date X value.
+            if has_date_only_col {
+                return None;
+            }
+            columns
+                .iter()
+                .find(|c| {
+                    c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::TimeOfDayMicros)
+                        && (c.raw_type.contains("us") || c.raw_type.contains("ms"))
+                })
+                .or_else(|| {
+                    columns.iter().find(|c| {
+                        c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::TimeOfDayMicros)
+                    })
+                })
+        })
+        // 3. Only fall back to a date-only column (`YYYYMMDD` / `Date32`) when there is NO intraday
+        //    tick time column (e.g. daily bars), avoiding collapsing single-day ticks onto one date X value.
+        .or_else(|| {
             (!has_split_tick_time).then(|| {
                 columns.iter().find(|c| {
-                    c.inferred_timestamp == Some(qpeek_core::TimestampEncoding::CalendarDate8)
+                    matches!(c.logical_type, LogicalType::Date32)
+                        || matches!(
+                            c.inferred_timestamp,
+                            Some(
+                                qpeek_core::TimestampEncoding::CalendarDate8
+                                    | qpeek_core::TimestampEncoding::EpochDays
+                            )
+                        )
                 })
             })?
         })
@@ -2073,6 +2116,16 @@ mod tests {
         assert_eq!(x, Some(0));
         assert_eq!(ys[0], 4); // Close prioritized first
         assert!(!ys.contains(&0));
+
+        // CFFEX L2 .log layout: col_1 is `time(s)`, col_27 is `time(us)` -> col_27 auto-selected as X!
+        let mut c1 = make_col(1, "col_1", LogicalType::Utf8, Some(TimestampEncoding::TimeOfDayMicros));
+        c1.raw_type = "time(s)".to_string();
+        let c3 = make_col(3, "col_3", LogicalType::Float64, None);
+        let mut c27 = make_col(27, "col_27", LogicalType::Utf8, Some(TimestampEncoding::TimeOfDayMicros));
+        c27.raw_type = "time(us)".to_string();
+        let (log_x, log_ys) = default_line_selection(&[c1, c3, c27]);
+        assert_eq!(log_x, Some(27));
+        assert_eq!(log_ys, vec![3]);
     }
 
     #[core::prelude::v1::test]

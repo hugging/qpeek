@@ -115,9 +115,9 @@ fn main() {
                 println!(
                     "qpeek {} | CSV / TXT + JSON / JSONL + Parquet + Arrow / Feather + Pickle + NumPy + {} + {} + {} + WonderTrader DSB Ready | Zero-Hold Handle OK",
                     env!("CARGO_PKG_VERSION"),
+                    info.summary_badge(),
                     sqlite_runtime_badge(),
-                    duckdb_runtime_badge(),
-                    info.summary_badge()
+                    duckdb_runtime_badge()
                 );
                 if !(info.deflate && info.blosc && info.lzf && info.zstd) {
                     eprintln!("Missing required HDF5 filter(s): {info:?}");

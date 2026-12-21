@@ -67,6 +67,9 @@ pub enum TimestampEncoding {
     CalendarMillis17,
     /// Intraday tick time-of-day `HHMMSSmmm` (e.g. `145957500` -> `14:59:57:500`, `90000500` -> `09:00:00:500`)
     TimeOfDayMillis9,
+    /// Intraday time-of-day in continuous microseconds since midnight `00:00:00` (`0..=86_400_000_000`),
+    /// parsed from string time literals like `09:29:00`, `09:29:08.694595`, or `09:29:08:694:595`.
+    TimeOfDayMicros,
     /// WonderTrader minute bar timestamp `(YYYY - 1990) * 100_000_000 + MMDDHHMM`
     /// (e.g. `3611261500` -> `2026-11-26 15:00`, `2004160916` -> `2010-04-16 09:16`).
     WtBarMinute,
@@ -470,6 +473,280 @@ pub fn infer_column_timestamp_encoding_f64(
     infer_column_timestamp_encoding_i64(col_name, &int_samples)
 }
 
+/// Howard Hinnant's exact `days_from_civil` algorithm: converts `(year, month, day)` to days since `1970-01-01`.
+#[inline]
+pub const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+#[inline]
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 9 {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+/// Parses an intraday time-of-day prefix (`HH:MM:SS`, `HH:MM:SS.fff[uuu[nnn]]`, `HH:MM:SS:mmm`,
+/// `HH:MM:SS:mmm:uuu`) into `(micros_since_midnight, has_subsec, bytes_consumed)`.
+fn parse_time_of_day_prefix(b: &[u8]) -> Option<(i64, bool, usize)> {
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let hh = parse_ascii_u32(&b[0..2])?;
+    let mm = parse_ascii_u32(&b[3..5])?;
+    let ss = parse_ascii_u32(&b[6..8])?;
+    let is_24 = hh == 24 && mm == 0 && ss == 0;
+    if !is_24 && !validate_hms(hh, mm, ss) {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut subsec_us = 0u32;
+    let mut has_subsec = false;
+
+    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        let start = pos + 1;
+        let mut end = start;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+        }
+        let digit_len = end - start;
+        if digit_len == 0 || digit_len > 9 {
+            return None;
+        }
+        // Scale fractional seconds to microseconds (first 6 digits, right-padded with zeros)
+        let mut us = 0u32;
+        for i in 0..6 {
+            us *= 10;
+            if i < digit_len {
+                us += u32::from(b[start + i] - b'0');
+            }
+        }
+        subsec_us = us;
+        has_subsec = true;
+        pos = end;
+    } else if pos < b.len() && b[pos] == b':' {
+        // Colon-separated subseconds common in exchange L2 logs: `HH:MM:SS:mmm` or `HH:MM:SS:mmm:uuu`
+        let s1 = pos + 1;
+        let mut e1 = s1;
+        while e1 < b.len() && b[e1].is_ascii_digit() {
+            e1 += 1;
+        }
+        let d1 = e1 - s1;
+        if d1 == 0 || d1 > 6 {
+            return None;
+        }
+        let v1 = parse_ascii_u32(&b[s1..e1])?;
+        if e1 < b.len() && b[e1] == b':' {
+            // `HH:MM:SS:mmm:uuu` (e.g. `09:29:08:694:595`)
+            if d1 > 3 || v1 > 999 {
+                return None;
+            }
+            let s2 = e1 + 1;
+            let mut e2 = s2;
+            while e2 < b.len() && b[e2].is_ascii_digit() {
+                e2 += 1;
+            }
+            let d2 = e2 - s2;
+            if d2 == 0 || d2 > 3 {
+                return None;
+            }
+            let v2 = parse_ascii_u32(&b[s2..e2])?;
+            if v2 > 999 {
+                return None;
+            }
+            subsec_us = v1 * 1_000 + v2;
+            has_subsec = true;
+            pos = e2;
+        } else if d1 <= 3 {
+            if v1 > 999 {
+                return None;
+            }
+            subsec_us = v1 * 1_000;
+            has_subsec = true;
+            pos = e1;
+        } else if d1 == 6 {
+            if v1 > 999_999 {
+                return None;
+            }
+            subsec_us = v1;
+            has_subsec = true;
+            pos = e1;
+        } else {
+            return None;
+        }
+    }
+
+    if is_24 && subsec_us != 0 {
+        return None;
+    }
+    let total_us =
+        (i64::from(hh) * 3_600 + i64::from(mm) * 60 + i64::from(ss)) * 1_000_000 + i64::from(subsec_us);
+    Some((total_us, has_subsec, pos))
+}
+
+/// Parses a string time/date/datetime literal into `(TimestampEncoding, numeric_value, has_subsec)`.
+///
+/// Supported formats (zero heap allocations):
+/// - Time-of-day: `HH:MM:SS`, `HH:MM:SS.fff[uuu[nnn]]`, `HH:MM:SS:mmm`, `HH:MM:SS:mmm:uuu` -> `TimeOfDayMicros`
+/// - Date-only: `YYYY-MM-DD`, `YYYY/MM/DD` -> `EpochDays`
+/// - Datetime: `YYYY-MM-DD[ T]HH:MM:SS[(.frac | :mmm[:uuu])][Z | ±HH:MM | ±HHMM]` -> `CivilMicros` or `EpochMicros`
+pub fn parse_any_timestamp_str(s: &str) -> Option<(TimestampEncoding, i64, bool)> {
+    let t = s.trim();
+    let b = t.as_bytes();
+    if b.len() < 8 || b.len() > 40 || !b[0].is_ascii_digit() {
+        return None;
+    }
+
+    // 1. Intraday time-of-day (`HH:MM:SS...`)
+    if b[2] == b':' && b[5] == b':' {
+        let (us, has_subsec, consumed) = parse_time_of_day_prefix(b)?;
+        if consumed == b.len() {
+            return Some((TimestampEncoding::TimeOfDayMicros, us, has_subsec));
+        }
+        return None;
+    }
+
+    // 2. Date or Datetime (`YYYY-MM-DD...` or `YYYY/MM/DD...`)
+    if b.len() >= 10 && (b[4] == b'-' || b[4] == b'/') && b[7] == b[4] {
+        let year = parse_ascii_u32(&b[0..4])? as i32;
+        let month = parse_ascii_u32(&b[5..7])?;
+        let day = parse_ascii_u32(&b[8..10])?;
+        if !validate_ymd(year, month, day) {
+            return None;
+        }
+        let days = days_from_civil(year, month, day);
+        if b.len() == 10 {
+            return Some((TimestampEncoding::EpochDays, days, false));
+        }
+        if b.len() >= 19 && matches!(b[10], b' ' | b'T' | b't') {
+            let (tod_us, has_subsec, consumed) = parse_time_of_day_prefix(&b[11..])?;
+            let rest = &b[11 + consumed..];
+            let base_us = days
+                .checked_mul(86_400_000_000)?
+                .checked_add(tod_us)?;
+            if rest.is_empty() {
+                return Some((TimestampEncoding::CivilMicros, base_us, has_subsec));
+            }
+            if rest == b"Z" || rest == b"z" {
+                return Some((TimestampEncoding::EpochMicros, base_us, has_subsec));
+            }
+            if matches!(rest[0], b'+' | b'-') {
+                let sign: i64 = if rest[0] == b'+' { 1 } else { -1 };
+                let (oh, om) = if rest.len() == 6 && rest[3] == b':' {
+                    (parse_ascii_u32(&rest[1..3])?, parse_ascii_u32(&rest[4..6])?)
+                } else if rest.len() == 5 {
+                    (parse_ascii_u32(&rest[1..3])?, parse_ascii_u32(&rest[3..5])?)
+                } else {
+                    return None;
+                };
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                let offset_us = sign * (i64::from(oh) * 3_600 + i64::from(om) * 60) * 1_000_000;
+                return Some((
+                    TimestampEncoding::EpochMicros,
+                    base_us.checked_sub(offset_us)?,
+                    has_subsec,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Parses a string timestamp literal converted into the unit of `encoding`.
+pub fn parse_timestamp_str_with_encoding(s: &str, encoding: TimestampEncoding) -> Option<i64> {
+    let (parsed_enc, val, _) = parse_any_timestamp_str(s)?;
+    if parsed_enc == encoding {
+        return Some(val);
+    }
+    match (parsed_enc, encoding) {
+        (TimestampEncoding::CivilMicros, TimestampEncoding::CivilSec)
+        | (TimestampEncoding::EpochMicros, TimestampEncoding::EpochSec) => {
+            Some(val.div_euclid(1_000_000))
+        }
+        (TimestampEncoding::CivilMicros, TimestampEncoding::CivilMillis)
+        | (TimestampEncoding::EpochMicros, TimestampEncoding::EpochMillis) => {
+            Some(val.div_euclid(1_000))
+        }
+        (TimestampEncoding::CivilMicros, TimestampEncoding::CivilNanos)
+        | (TimestampEncoding::EpochMicros, TimestampEncoding::EpochNanos) => {
+            val.checked_mul(1_000)
+        }
+        (TimestampEncoding::EpochMicros, TimestampEncoding::CivilMicros)
+        | (TimestampEncoding::CivilMicros, TimestampEncoding::EpochMicros) => Some(val),
+        _ => None,
+    }
+}
+
+/// Infers a string timestamp encoding across a sample of non-null string cells.
+/// Returns `Some((encoding, has_subsec))` when `>= 90%` of non-empty samples match consistently.
+pub fn infer_column_timestamp_encoding_str(
+    col_name: &str,
+    samples: &[&str],
+) -> Option<(TimestampEncoding, bool)> {
+    if samples.is_empty() || has_non_time_column_hint(col_name) {
+        return None;
+    }
+
+    let mut candidate: Option<TimestampEncoding> = None;
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    let mut any_subsec = false;
+
+    for &raw in samples.iter().take(128) {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        total += 1;
+        if let Some((enc, _, has_subsec)) = parse_any_timestamp_str(t) {
+            match candidate {
+                None => {
+                    candidate = Some(enc);
+                    matched += 1;
+                    any_subsec |= has_subsec;
+                }
+                Some(prev) if prev == enc => {
+                    matched += 1;
+                    any_subsec |= has_subsec;
+                }
+                Some(TimestampEncoding::CivilMicros) if enc == TimestampEncoding::EpochMicros => {
+                    candidate = Some(TimestampEncoding::EpochMicros);
+                    matched += 1;
+                    any_subsec |= has_subsec;
+                }
+                Some(TimestampEncoding::EpochMicros) if enc == TimestampEncoding::CivilMicros => {
+                    matched += 1;
+                    any_subsec |= has_subsec;
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+
+    if total > 0 && matched * 10 >= total * 9 {
+        candidate.map(|enc| (enc, any_subsec))
+    } else {
+        None
+    }
+}
+
 /// Howard Hinnant's exact `civil_from_days` algorithm: converts days since `1970-01-01` to `(year, month, day)`.
 #[inline]
 pub const fn civil_from_days(days_since_1970: i64) -> (i32, u32, u32) {
@@ -632,6 +909,24 @@ pub fn format_timestamp_i64(value: i64, encoding: TimestampEncoding, tz: Display
                 "24:00:00:000".to_string()
             } else if (240_000..240_060).contains(&value) {
                 format!("24:00:{:02}:000", value % 100)
+            } else {
+                value.to_string()
+            }
+        }
+        TimestampEncoding::TimeOfDayMicros => {
+            if (0..=86_400_000_000).contains(&value) {
+                let total_secs = value / 1_000_000;
+                let us = (value % 1_000_000) as u32;
+                let hh = total_secs / 3_600;
+                let mm = (total_secs % 3_600) / 60;
+                let ss = total_secs % 60;
+                if us == 0 {
+                    format!("{hh:02}:{mm:02}:{ss:02}")
+                } else if us % 1_000 == 0 {
+                    format!("{hh:02}:{mm:02}:{ss:02}.{:03}", us / 1_000)
+                } else {
+                    format!("{hh:02}:{mm:02}:{ss:02}.{us:06}")
+                }
             } else {
                 value.to_string()
             }
@@ -889,7 +1184,7 @@ pub fn format_cell(cell: CellRef<'_>, schema: &ColumnSchema, opts: FormatOptions
         CellRef::Str(s) => FormattedCell {
             text: s.to_string(),
             badge: None,
-            is_numeric_or_time: false,
+            is_numeric_or_time: schema.effective_timestamp_encoding().is_some(),
         },
         CellRef::Bytes(b) => {
             if opts.raw_mode {
@@ -1308,5 +1603,53 @@ mod tests {
         assert_eq!(col.cell_at(1), CellRef::Null);
         assert_eq!(col.cell_at(2), CellRef::Str("IM2612"));
         assert_eq!(col.cell_at(3), CellRef::Str(""));
+    }
+
+    #[test]
+    fn parses_string_time_of_day_colon_micros_and_iso_datetimes() {
+        // CFFEX L2 .log format: `HH:MM:SS:mmm:uuu` and `HH:MM:SS`
+        let (enc, us, has_subsec) =
+            parse_any_timestamp_str("09:29:08:694:595").expect("parse CFFEX colon micros");
+        assert_eq!(enc, TimestampEncoding::TimeOfDayMicros);
+        assert!(has_subsec);
+        assert_eq!(us, (9 * 3600 + 29 * 60 + 8) * 1_000_000 + 694_595);
+        assert_eq!(
+            format_timestamp_i64(us, TimestampEncoding::TimeOfDayMicros, DisplayTimezone::UtcPlus8),
+            "09:29:08.694595"
+        );
+
+        let (enc_s, sec_us, has_subsec_s) =
+            parse_any_timestamp_str("09:29:00").expect("parse HH:MM:SS");
+        assert_eq!(enc_s, TimestampEncoding::TimeOfDayMicros);
+        assert!(!has_subsec_s);
+        assert_eq!(
+            format_timestamp_i64(sec_us, TimestampEncoding::TimeOfDayMicros, DisplayTimezone::Utc),
+            "09:29:00"
+        );
+
+        // ISO civil datetime & date round-trip
+        assert_eq!(civil_from_days(days_from_civil(2024, 5, 31)), (2024, 5, 31));
+        assert_eq!(civil_from_days(days_from_civil(2000, 2, 29)), (2000, 2, 29));
+        let (dt_enc, dt_us, dt_sub) =
+            parse_any_timestamp_str("2024-05-31 09:29:08.694595").expect("parse ISO datetime");
+        assert_eq!(dt_enc, TimestampEncoding::CivilMicros);
+        assert!(dt_sub);
+        assert_eq!(
+            format_timestamp_i64(dt_us, dt_enc, DisplayTimezone::UtcPlus8),
+            "2024-05-31 09:29:08.694595"
+        );
+
+        // Column inference on unnamed `col_27`
+        assert_eq!(
+            infer_column_timestamp_encoding_str(
+                "col_27",
+                &["09:29:08:694:595", "09:29:08:694:632", "09:29:08:694:642"]
+            ),
+            Some((TimestampEncoding::TimeOfDayMicros, true))
+        );
+        assert_eq!(
+            infer_column_timestamp_encoding_str("col_0", &["HO2406-C-1950", "HO2406-C-2000"]),
+            None
+        );
     }
 }

@@ -122,10 +122,9 @@ pub struct QpeekWorkspaceView {
     selected_node_id: Option<String>,
     sidebar_scroll_handle: ScrollHandle,
 
-    // Multi-tab workspace state (single-click preview reuse vs double-click pinned tabs)
+    // Multi-tab workspace state: every opened file/table stays open in the tab bar until closed.
     tab_order: Vec<TabKey>,
     tab_scroll_handle: ScrollHandle,
-    preview_panel: Option<Entity<DatasetTabPanel>>,
     panels_by_key: HashMap<TabKey, Entity<DatasetTabPanel>>,
     active_key: Option<TabKey>,
 
@@ -301,7 +300,6 @@ impl QpeekWorkspaceView {
             sidebar_scroll_handle: ScrollHandle::new(),
             tab_order: Vec::new(),
             tab_scroll_handle: ScrollHandle::new(),
-            preview_panel: None,
             panels_by_key: HashMap::new(),
             active_key: None,
             tracked_stamps: HashMap::new(),
@@ -343,11 +341,44 @@ impl QpeekWorkspaceView {
         this
     }
 
+    fn find_tree_node_id_for_tab(nodes: &[TreeNode], key: &TabKey) -> Option<String> {
+        let mut file_fallback: Option<String> = None;
+        for node in nodes {
+            match &node.kind {
+                TreeNodeKind::Dataset { address, .. }
+                | TreeNodeKind::ScalarPreview { address, .. }
+                    if address.file_path == key.file_path
+                        && address.internal_path == key.internal_path =>
+                {
+                    return Some(node.id.clone());
+                }
+                TreeNodeKind::File { path, .. }
+                    if path == &key.file_path
+                        && (key.internal_path.is_empty() || key.internal_path == "/") =>
+                {
+                    if file_fallback.is_none() {
+                        file_fallback = Some(node.id.clone());
+                    }
+                }
+                _ => {}
+            }
+            if let Some(children) = node.children.as_deref() {
+                if let Some(found) = Self::find_tree_node_id_for_tab(children, key) {
+                    return Some(found);
+                }
+            }
+        }
+        file_fallback
+    }
+
     fn select_tab_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
         self.csv_menu = ActiveCsvMenu::None;
         if let Some(key) = self.tab_order.get(index).cloned() {
             if let Some(panel) = self.panels_by_key.get(&key) {
                 self.active_tab = panel.read(cx).active_view();
+                if let Some(node_id) = Self::find_tree_node_id_for_tab(&self.tree_roots, &key) {
+                    self.selected_node_id = Some(node_id);
+                }
                 self.active_key = Some(key);
                 cx.notify();
             }
@@ -375,7 +406,7 @@ impl QpeekWorkspaceView {
 
     /// Unified entry point for CLI arguments, native file/folder dialogs, and drag-and-drop.
     pub fn ingest_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let mut first_openable: Option<(DatasetAddress, u64)> = None;
+        let mut openable: Vec<(DatasetAddress, u64)> = Vec::new();
 
         for path in paths {
             let Some(node_id) = upsert_root_path(&mut self.tree_roots, path.clone()) else {
@@ -397,15 +428,10 @@ impl QpeekWorkspaceView {
                 });
                 self.status_message = format!("Scanning workspace '{}'...", path.display());
             } else {
-                let open_addr = if first_openable.is_none() {
-                    find_node(&self.tree_roots, &node_id)
-                        .and_then(|node| openable_address_for_node(&node.kind))
-                } else {
-                    None
-                };
+                let open_addr = find_node(&self.tree_roots, &node_id)
+                    .and_then(|node| openable_address_for_node(&node.kind));
                 if let Some(addr) = open_addr {
-                    // Combine tree inspection + metadata + first 512 rows into ONE single worker pass!
-                    first_openable = Some((addr, req_id));
+                    openable.push((addr, req_id));
                 } else {
                     let _ = self.worker.send(WorkerRequest::InspectFile {
                         request_id: req_id,
@@ -416,8 +442,24 @@ impl QpeekWorkspaceView {
             }
         }
 
-        if let Some((addr, tree_req_id)) = first_openable {
-            self.open_dataset_tab_inner(addr, true, Some(tree_req_id), window, cx);
+        // Open a persistent tab for each dropped/selected file (up to 8 at once); if > 8 files
+        // are dropped simultaneously, open the first tab and only inspect the rest in the tree.
+        const MAX_BULK_OPEN_TABS: usize = 8;
+        if openable.len() <= MAX_BULK_OPEN_TABS {
+            for (addr, tree_req_id) in openable {
+                self.open_dataset_tab_inner(addr, Some(tree_req_id), window, cx);
+            }
+        } else {
+            let mut iter = openable.into_iter();
+            if let Some((first_addr, first_req_id)) = iter.next() {
+                self.open_dataset_tab_inner(first_addr, Some(first_req_id), window, cx);
+            }
+            for (addr, req_id) in iter {
+                let _ = self.worker.send(WorkerRequest::InspectFile {
+                    request_id: req_id,
+                    path: addr.file_path,
+                });
+            }
         }
         cx.notify();
     }
@@ -426,7 +468,7 @@ impl QpeekWorkspaceView {
         let prompt_msg = if directories {
             "Open Quant Workspace Folder"
         } else {
-            "Open Data File (.csv, .tsv, .txt, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .sqlite, .duckdb, .ddb, .db, .h5, .dsb)"
+            "Open Data File (.csv, .tsv, .txt, .log, .json, .jsonl, .parquet, .arrow, .feather, .ipc, .pkl, .npy, .npz, .h5, .sqlite, .duckdb, .ddb, .db, .dsb)"
         };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
@@ -497,15 +539,13 @@ impl QpeekWorkspaceView {
     fn on_tree_row_click(
         &mut self,
         row: &FlatTreeRow,
-        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.selected_node_id = Some(row.id.clone());
 
         if let Some(addr) = openable_address_for_node(&row.kind) {
-            let is_pin = click_count >= 2;
-            self.open_dataset_tab(addr, !is_pin, window, cx);
+            self.open_dataset_tab(addr, window, cx);
             // Also expand file node if collapsed so user sees internal table shape
             if matches!(row.kind, TreeNodeKind::File { .. }) && !self.expanded_ids.contains(&row.id)
             {
@@ -517,30 +557,26 @@ impl QpeekWorkspaceView {
         cx.notify();
     }
 
-    /// Opens `address` in the workspace `TabBar`:
-    /// - `is_preview == true` (single-click): reuses existing preview tab or opens a preview tab.
-    /// - `is_preview == false` (double-click): pins existing preview tab or opens a new pinned tab.
+    /// Opens `address` as a persistent tab in the workspace `TabBar`, or focuses its existing tab.
     pub fn open_dataset_tab(
         &mut self,
         address: DatasetAddress,
-        is_preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_dataset_tab_inner(address, is_preview, None, window, cx);
+        self.open_dataset_tab_inner(address, None, window, cx);
     }
 
     fn open_dataset_tab_inner(
         &mut self,
         address: DatasetAddress,
-        is_preview: bool,
         tree_request_id: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = TabKey::from(&address);
 
-        // 1. Already open in an existing tab?
+        // 1. Already open in an existing tab? Focus it without duplicating.
         if let Some(existing) = self.panels_by_key.get(&key).cloned() {
             if let Some(tid) = tree_request_id {
                 let _ = self.worker.send(WorkerRequest::InspectFile {
@@ -548,53 +584,13 @@ impl QpeekWorkspaceView {
                     path: address.file_path.clone(),
                 });
             }
-            if !is_preview {
-                existing.update(cx, |panel, cx| panel.pin(cx));
-                if self
-                    .preview_panel
-                    .as_ref()
-                    .is_some_and(|p| p.entity_id() == existing.entity_id())
-                {
-                    self.preview_panel = None;
-                }
-            }
             self.active_key = Some(key);
             self.active_tab = existing.read(cx).active_view();
             cx.notify();
             return;
         }
 
-        // 2. Single-click preview mode: reuse existing preview tab if still open
-        if is_preview {
-            if let Some(prev) = self.preview_panel.clone() {
-                let old_key = TabKey::from(prev.read(cx).address());
-                if self.panels_by_key.remove(&old_key).is_some() {
-                    if let Some(slot) = self.tab_order.iter_mut().find(|k| **k == old_key) {
-                        *slot = key.clone();
-                    } else {
-                        self.tab_order.push(key.clone());
-                    }
-                    prev.update(cx, |panel, cx| {
-                        panel.switch_dataset(address.clone(), true, cx);
-                    });
-                    self.panels_by_key.insert(key.clone(), prev.clone());
-                    // M1: If the previously previewed file is no longer referenced by any open tab,
-                    // silently evict its background engine cache to reclaim RAM immediately.
-                    if old_key.file_path != key.file_path {
-                        self.evict_file_cache_if_unused(&old_key.file_path);
-                    }
-                    self.active_key = Some(key);
-                    self.active_tab = prev.read(cx).active_view();
-                    self.dispatch_fast_open_for_panel(&prev, address, tree_request_id, cx);
-                    cx.notify();
-                    return;
-                } else {
-                    self.preview_panel = None;
-                }
-            }
-        }
-
-        // 3. Create a fresh `DatasetTabPanel` and append to the workspace `TabBar`
+        // 2. Create a fresh persistent `DatasetTabPanel` and append to the workspace `TabBar`
         let worker_for_page = self.worker.clone();
         let on_request_page = make_page_request_callback(move |slice| {
             let req_id = worker_for_page.allocate_request_id();
@@ -638,7 +634,6 @@ impl QpeekWorkspaceView {
         let panel = cx.new(|cx| {
             DatasetTabPanel::new(
                 address.clone(),
-                is_preview,
                 format_opts,
                 candle_scheme,
                 heatmap,
@@ -651,9 +646,6 @@ impl QpeekWorkspaceView {
             )
         });
 
-        if is_preview {
-            self.preview_panel = Some(panel.clone());
-        }
         self.tab_order.push(key.clone());
         self.panels_by_key.insert(key.clone(), panel.clone());
         self.active_key = Some(key);
@@ -826,7 +818,6 @@ impl QpeekWorkspaceView {
                         if matching_panels.is_empty() {
                             self.open_dataset_tab(
                                 DatasetAddress::new(&path, FileFormat::Sqlite, "/"),
-                                true,
                                 window,
                                 cx,
                             );
@@ -1139,19 +1130,12 @@ impl QpeekWorkspaceView {
     }
 
     fn close_tab_by_key(&mut self, key: &TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.panels_by_key.remove(key) else {
+        if self.panels_by_key.remove(key).is_none() {
             return;
-        };
+        }
         let removed_pos = self.tab_order.iter().position(|k| k == key);
         if let Some(pos) = removed_pos {
             self.tab_order.remove(pos);
-        }
-        if self
-            .preview_panel
-            .as_ref()
-            .is_some_and(|p| p.entity_id() == panel.entity_id())
-        {
-            self.preview_panel = None;
         }
         // M1: Release background engine caches (Pickle/DSB/CSV) once no open tab references this file.
         self.evict_file_cache_if_unused(&key.file_path);
@@ -1167,6 +1151,9 @@ impl QpeekWorkspaceView {
             let next_key = self.tab_order[next_ix].clone();
             if let Some(next_panel) = self.panels_by_key.get(&next_key) {
                 self.active_tab = next_panel.read(cx).active_view();
+            }
+            if let Some(node_id) = Self::find_tree_node_id_for_tab(&self.tree_roots, &next_key) {
+                self.selected_node_id = Some(node_id);
             }
             self.active_key = Some(next_key);
         }
@@ -1254,7 +1241,6 @@ impl QpeekWorkspaceView {
         self.selected_node_id = None;
         self.tab_order.clear();
         self.panels_by_key.clear();
-        self.preview_panel = None;
         self.active_key = None;
         self.active_tab = WorkspaceViewTab::Table;
         self.tracked_stamps.clear();
@@ -1502,7 +1488,7 @@ impl QpeekWorkspaceView {
             cx.notify();
             return;
         }
-        self.open_dataset_tab(item.address, false, window, cx);
+        self.open_dataset_tab(item.address, window, cx);
     }
 
     fn confirm_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1958,7 +1944,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_xs()
                             .text_color(fg_muted)
-                            .child("1× Preview · 2× Pin")
+                            .child("Click to Open Tab")
                             .into_any_element()
                     }),
             )
@@ -1971,15 +1957,15 @@ impl QpeekWorkspaceView {
                     .text_xs()
                     .text_color(fg_muted)
                     .child("Drop files/folders here or press Ctrl+O:")
-                    .child("• CSV / TXT (.csv, .tsv, .txt, .gz, .zst)")
+                    .child("• CSV / TXT (.csv, .tsv, .txt, .log, .gz, .zst)")
                     .child("• JSON / JSONL (.json, .jsonl, .ndjson, .gz, .zst)")
                     .child("• Parquet (.parquet, .parq, .pq)")
                     .child("• Arrow / Feather (.arrow, .arrows, .feather, .ipc, .ftr)")
                     .child("• Pickle (.pkl, .pickle, .pk, .gz, .zst)")
                     .child("• NumPy (.npy, .npz, .gz, .zst)")
+                    .child("• HDF5 (.h5, .hdf5)")
                     .child("• SQLite (.sqlite, .sqlite3, .db3, .db, .gz, .zst)")
                     .child("• DuckDB (.duckdb, .ddb, .db · plugins\\duckdb.dll)")
-                    .child("• HDF5 (.h5, .hdf5)")
                     .child("• WonderTrader DSB (.dsb, .dmb)")
                     .into_any_element()
             } else {
@@ -2047,13 +2033,8 @@ impl QpeekWorkspaceView {
                                 gpui_kit::transparent_black()
                             })
                             .hover(move |s| s.bg(list_hover))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                this.on_tree_row_click(
-                                    &row_clone,
-                                    event.click_count(),
-                                    window,
-                                    cx,
-                                );
+                            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                                this.on_tree_row_click(&row_clone, window, cx);
                             }))
                             .child(
                                 div()
@@ -2175,14 +2156,21 @@ impl QpeekWorkspaceView {
                     let p = panel.read(cx);
                     let badge = p.address().format_badge();
                     let title = p.address().display_title();
-                    let is_preview = p.is_preview();
                     let is_modified = p.is_externally_modified();
                     let key_for_close = key.clone();
+                    let key_for_mid = key.clone();
 
                     let mut label = div()
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_by_key(&key_for_mid, window, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .px_1()
@@ -2192,13 +2180,8 @@ impl QpeekWorkspaceView {
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .child(badge),
-                        );
-
-                    let mut name_el = div().text_xs().child(title);
-                    if is_preview {
-                        name_el = name_el.italic();
-                    }
-                    label = label.child(name_el);
+                        )
+                        .child(div().text_xs().child(title));
 
                     if is_modified {
                         label = label.child(
@@ -2317,7 +2300,7 @@ impl QpeekWorkspaceView {
                         div()
                             .text_sm()
                             .text_color(fg_muted)
-                            .child("Drag & drop .csv / .txt / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .sqlite / .duckdb / .ddb / .db / .h5 / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
+                            .child("Drag & drop .csv / .txt / .log / .json / .jsonl / .parquet / .arrow / .feather / .pkl / .npy / .npz / .h5 / .sqlite / .duckdb / .ddb / .db / .dsb files or click Open File (Ctrl+O) / Open Folder (Ctrl+Shift+O)."),
                     )
                     .child(
                         div()
@@ -2357,7 +2340,7 @@ impl QpeekWorkspaceView {
                             .text_xs()
                             .text_color(fg_muted)
                             .child(format!(
-                                "All 10 Engines Ready: CSV/TXT · JSON/JSONL · Parquet · Arrow/Feather · Pickle · NumPy · {} · {} · Static HDF5 · WonderTrader DSB",
+                                "All 10 Engines Ready: CSV/TXT · JSON/JSONL · Parquet · Arrow/Feather · Pickle · NumPy · Static HDF5 · {} · {} · WonderTrader DSB",
                                 sqlite_runtime_badge(),
                                 duckdb_runtime_badge(),
                             )),
@@ -3309,7 +3292,7 @@ impl QpeekWorkspaceView {
                             .text_xs()
                             .text_color(fg_muted)
                             .child(format!(
-                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · {sqlite_ver} · {duckdb_ver} · Static {hdf5_ver} · WonderTrader DSB · Zero-Hold Handle"
+                                "Engines: CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · Static {hdf5_ver} · {sqlite_ver} · {duckdb_ver} · WonderTrader DSB · Zero-Hold Handle"
                             )),
                     )
                     .child(
@@ -3922,14 +3905,16 @@ impl QpeekWorkspaceView {
         let (active_meta_summary, active_engine_badge) = match self.active_panel() {
             Some(p) => {
                 let panel = p.read(cx);
-                let pin_tag = if panel.is_preview() {
-                    "Preview"
-                } else {
-                    "Pinned"
-                };
+                let tab_count = self.tab_order.len();
                 let dims = panel
                     .meta()
-                    .map(|m| format!("{} × {} ({pin_tag})", m.row_count, m.col_count))
+                    .map(|m| {
+                        if tab_count > 1 {
+                            format!("{} × {} · {tab_count} tabs", m.row_count, m.col_count)
+                        } else {
+                            format!("{} × {}", m.row_count, m.col_count)
+                        }
+                    })
                     .unwrap_or_default();
                 let engine_badge = match panel.address().format {
                     FileFormat::Parquet => panel
@@ -3984,7 +3969,7 @@ impl QpeekWorkspaceView {
             }
             None => (
                 String::new(),
-                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · SQLite · DuckDB · HDF5 · WonderTrader DSB".to_string(),
+                "CSV / TXT · JSON / JSONL · Parquet · Arrow / Feather · Pickle · NumPy · HDF5 · SQLite · DuckDB · WonderTrader DSB".to_string(),
             ),
         };
 

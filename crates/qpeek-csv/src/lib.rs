@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex};
 
 use qpeek_core::{
     detect_supported_file_fast, evict_file_leases, global_cache_record, global_cache_remove,
-    global_cache_touch, is_network_path, open_leased_readonly, read_decoded_stream_unlocked,
-    ChartDataResult, ChartSeriesKind, ChartSeriesRequest, ColumnSchema, CompressionKind,
-    CsvDelimiterChoice, CsvDialectInfo, CsvDialectOverride, CsvEncodingChoice, DataSource,
-    DatasetAddress, DatasetMeta, FileFormat, FileStamp, KeyValueAttr, OhlcvBar, QpeekError,
-    QpeekResult, SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice,
-    TreeNode, TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
+    global_cache_touch, is_network_path, open_leased_readonly, parse_any_timestamp_str,
+    parse_timestamp_str_with_encoding, read_decoded_stream_unlocked, ChartDataResult,
+    ChartSeriesKind, ChartSeriesRequest, ColumnSchema, CompressionKind, CsvDelimiterChoice,
+    CsvDialectInfo, CsvDialectOverride, CsvEncodingChoice, DataSource, DatasetAddress, DatasetMeta,
+    FileFormat, FileStamp, KeyValueAttr, LogicalType, OhlcvBar, QpeekError, QpeekResult,
+    SliceRequest, StreamingLineDownsampler, StreamingOhlcvDownsampler, TableSlice, TreeNode,
+    TreeNodeKind, DEFAULT_MAX_DECOMPRESSED_BYTES,
 };
 
 use crate::encoding::{decode_bytes, is_utf16, resolve_encoding};
@@ -656,6 +657,16 @@ impl DataSource for CsvEngine {
                     })
                     .collect();
 
+                let x_ts_enc = x_col.and_then(|xc| {
+                    cached
+                        .schemas
+                        .get(xc)
+                        .and_then(|s| s.effective_timestamp_encoding())
+                });
+                let x_is_str = x_col
+                    .and_then(|xc| cached.schemas.get(xc))
+                    .is_some_and(|s| matches!(s.logical_type, LogicalType::Utf8));
+
                 let mut fields: Vec<Cow<'_, str>> = Vec::with_capacity(cached.schemas.len());
                 let mut process_line = |seq_idx: usize, rec: &str| {
                     // SAFETY of Cow lifetime: `fields` is cleared at the start of every call and only borrowed within this closure
@@ -664,7 +675,19 @@ impl DataSource for CsvEngine {
                         std::mem::take(&mut fields).into_iter().map(|_| Cow::Borrowed("")).collect();
                     local_fields.clear();
                     split_record_fields_cow(rec, delimiter, &mut local_fields);
-                    let xv = x_col.and_then(|xc| local_fields.get(xc).and_then(|s| parse_f64_cell(s)));
+                    let xv = x_col.and_then(|xc| {
+                        local_fields.get(xc).and_then(|s| {
+                            if x_is_str {
+                                x_ts_enc
+                                    .and_then(|enc| parse_timestamp_str_with_encoding(s, enc))
+                                    .or_else(|| parse_any_timestamp_str(s).map(|(_, v, _)| v))
+                                    .map(|v| v as f64)
+                                    .or_else(|| parse_f64_cell(s))
+                            } else {
+                                parse_f64_cell(s)
+                            }
+                        })
+                    });
                     for (s_idx, &yc) in valid_y_cols.iter().enumerate() {
                         if let Some(yv) = local_fields.get(yc).and_then(|s| parse_f64_cell(s)) {
                             downsamplers[s_idx].1.push(seq_idx, xv, yv);
@@ -713,6 +736,16 @@ impl DataSource for CsvEngine {
                 close_col,
                 volume_col,
             } => {
+                let time_ts_enc = time_col.and_then(|tc| {
+                    cached
+                        .schemas
+                        .get(tc)
+                        .and_then(|s| s.effective_timestamp_encoding())
+                });
+                let time_is_str = time_col
+                    .and_then(|tc| cached.schemas.get(tc))
+                    .is_some_and(|s| matches!(s.logical_type, LogicalType::Utf8));
+
                 let mut agg = StreamingOhlcvDownsampler::new(span, req.target_buckets);
                 let mut fields: Vec<Cow<'_, str>> = Vec::with_capacity(cached.schemas.len());
                 let mut process_line = |seq_idx: usize, rec: &str| {
@@ -729,8 +762,15 @@ impl DataSource for CsvEngine {
                     ) {
                         let ts_raw = time_col.and_then(|tc| {
                             local_fields.get(tc).and_then(|s| {
-                                parse_i64_cell(s)
-                                    .or_else(|| parse_f64_cell(s).map(|v| v.round() as i64))
+                                if time_is_str {
+                                    time_ts_enc
+                                        .and_then(|enc| parse_timestamp_str_with_encoding(s, enc))
+                                        .or_else(|| parse_any_timestamp_str(s).map(|(_, v, _)| v))
+                                        .or_else(|| parse_i64_cell(s))
+                                } else {
+                                    parse_i64_cell(s)
+                                        .or_else(|| parse_f64_cell(s).map(|v| v.round() as i64))
+                                }
                             })
                         });
                         let vol = volume_col

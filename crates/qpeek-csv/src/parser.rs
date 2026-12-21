@@ -4,8 +4,9 @@ use std::path::Path;
 
 use qpeek_core::{
     has_symbol_column_hint, has_time_column_hint, infer_column_timestamp_encoding_f64,
-    infer_column_timestamp_encoding_i64, ColumnData, ColumnRole, ColumnSchema,
-    CompactStringBuilder, CsvDelimiterChoice, LogicalType,
+    infer_column_timestamp_encoding_i64, infer_column_timestamp_encoding_str, ColumnData,
+    ColumnRole, ColumnSchema, CompactStringBuilder, CsvDelimiterChoice, LogicalType,
+    TimestampEncoding,
 };
 
 /// Result of sniffing delimiter and header presence from sample records.
@@ -504,6 +505,7 @@ pub fn infer_column_schemas(
     }
 
     let mut schemas = Vec::with_capacity(col_count);
+    let has_explicit_header = header_fields.is_some();
     for col_idx in 0..col_count {
         let name = header_fields
             .and_then(|h| h.get(col_idx))
@@ -519,6 +521,7 @@ pub fn infer_column_schemas(
         let mut all_bool = true;
         let mut int_samples = Vec::new();
         let mut float_samples = Vec::new();
+        let mut str_samples: Vec<&str> = Vec::new();
 
         for row in sample_rows {
             let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
@@ -527,6 +530,9 @@ pub fn infer_column_schemas(
                 continue;
             }
             non_null += 1;
+            if str_samples.len() < 128 {
+                str_samples.push(raw);
+            }
 
             if all_bool && parse_bool_cell(raw).is_none() {
                 all_bool = false;
@@ -557,12 +563,26 @@ pub fn infer_column_schemas(
         } else if all_float {
             let ts = infer_column_timestamp_encoding_f64(&name, &float_samples);
             (LogicalType::Float64, "float64".to_string(), ts)
+        } else if let Some((ts_enc, has_subsec)) =
+            infer_column_timestamp_encoding_str(&name, &str_samples)
+        {
+            let label = match ts_enc {
+                TimestampEncoding::TimeOfDayMicros if has_subsec => "time(us)",
+                TimestampEncoding::TimeOfDayMicros => "time(s)",
+                TimestampEncoding::EpochDays => "date",
+                _ => "datetime",
+            };
+            (LogicalType::Utf8, label.to_string(), Some(ts_enc))
         } else {
             (LogicalType::Utf8, "string".to_string(), None)
         };
 
-        let frozen_by_default =
-            inferred_timestamp.is_some() || has_time_column_hint(&name) || has_symbol_column_hint(&name);
+        // Preserve natural `col_0, col_1, ...` order in headerless logs/CSVs so distant time
+        // columns like `col_27` aren't yanked to the far left ahead of `col_0`.
+        let frozen_by_default = has_explicit_header
+            && (inferred_timestamp.is_some()
+                || has_time_column_hint(&name)
+                || has_symbol_column_hint(&name));
 
         schemas.push(ColumnSchema {
             index: col_idx,
