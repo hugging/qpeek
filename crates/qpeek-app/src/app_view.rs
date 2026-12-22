@@ -22,9 +22,9 @@ use qpeek_hdf5::Hdf5RuntimeInfo;
 use qpeek_sqlite::sqlite_runtime_badge;
 
 use crate::actions::{
-    CloseActiveTab, CloseOverlay, CopySelection, GoToRowOrTime, OpenFiles, OpenFolder, PageDown,
-    PageUp, QuickSwitcher, ReloadHot, RowDown, RowUp, ShowAbout, SwitchToChart, SwitchToSchema,
-    SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone,
+    CloseActiveTab, CloseOverlay, CopySelection, GoToRowOrTime, NextTab, OpenFiles, OpenFolder,
+    PageDown, PageUp, PrevTab, QuickSwitcher, ReloadHot, RowDown, RowUp, ShowAbout, SwitchToChart,
+    SwitchToSchema, SwitchToTable, ToggleCandleScheme, ToggleRaw, ToggleTheme, ToggleTimezone,
     QUICK_SWITCHER_CONTEXT, TABLE_NAV_CONTEXT, WORKSPACE_CONTEXT,
 };
 use crate::config::{
@@ -60,37 +60,47 @@ enum ActiveCsvMenu {
     Delimiter,
 }
 
-fn app_brand_icon_sm() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../assets/qpeek_icon_40.png").to_vec(),
-        ))
-    })
-    .clone()
+/// Exact physical-pixel DPI buckets embedded for zero-downsampling 1:1 GPU rendering
+/// (`DirectXAtlas` uses `MipLevels: 1` + straight-alpha bilinear filtering; matching exact
+/// physical device pixels + alpha edge color-bleed eliminates all small-icon jaggedness).
+const BRAND_ICON_BUCKETS: &[u32] = &[20, 25, 30, 35, 40, 48, 60, 64, 72, 80, 96, 128];
+
+fn select_brand_icon_bucket(logical_px: f32, scale_factor: f32) -> u32 {
+    let target = (logical_px * scale_factor.max(1.0)).round() as u32;
+    *BRAND_ICON_BUCKETS
+        .iter()
+        .min_by_key(|&&sz| sz.abs_diff(target))
+        .unwrap_or(&40)
 }
 
-fn app_brand_icon_md() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../assets/qpeek_icon_96.png").to_vec(),
-        ))
-    })
-    .clone()
-}
+fn app_brand_icon_for_logical_px(logical_px: f32, scale_factor: f32) -> Arc<Image> {
+    macro_rules! cached_icon {
+        ($path:literal) => {{
+            static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+            ICON.get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    include_bytes!($path).to_vec(),
+                ))
+            })
+            .clone()
+        }};
+    }
 
-fn app_brand_icon_lg() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../assets/qpeek_icon_128.png").to_vec(),
-        ))
-    })
-    .clone()
+    match select_brand_icon_bucket(logical_px, scale_factor) {
+        20 => cached_icon!("../../../assets/qpeek_icon_20.png"),
+        25 => cached_icon!("../../../assets/qpeek_icon_25.png"),
+        30 => cached_icon!("../../../assets/qpeek_icon_30.png"),
+        35 => cached_icon!("../../../assets/qpeek_icon_35.png"),
+        40 => cached_icon!("../../../assets/qpeek_icon_40.png"),
+        48 => cached_icon!("../../../assets/qpeek_icon_48.png"),
+        60 => cached_icon!("../../../assets/qpeek_icon_60.png"),
+        64 => cached_icon!("../../../assets/qpeek_icon_64.png"),
+        72 => cached_icon!("../../../assets/qpeek_icon_72.png"),
+        80 => cached_icon!("../../../assets/qpeek_icon_80.png"),
+        96 => cached_icon!("../../../assets/qpeek_icon_96.png"),
+        _ => cached_icon!("../../../assets/qpeek_icon_128.png"),
+    }
 }
 
 /// Canonical tab key ignoring transient 3D slice index so changing a 3D slice reuses the same tab.
@@ -125,6 +135,7 @@ pub struct QpeekWorkspaceView {
     // Multi-tab workspace state: every opened file/table stays open in the tab bar until closed.
     tab_order: Vec<TabKey>,
     tab_scroll_handle: ScrollHandle,
+    last_tab_count: usize,
     panels_by_key: HashMap<TabKey, Entity<DatasetTabPanel>>,
     active_key: Option<TabKey>,
 
@@ -144,10 +155,11 @@ pub struct QpeekWorkspaceView {
     dark_mode: bool,
     status_message: String,
 
-    // Ctrl+P Quick Switcher, Ctrl+G Go-To, & Options / Help dropdown menu state
+    // Ctrl+P Quick Switcher, Ctrl+G Go-To, & Options / Help / Tabs dropdown menu state
     active_overlay: ActiveOverlay,
     options_menu_open: bool,
     help_menu_open: bool,
+    tabs_menu_open: bool,
     csv_menu: ActiveCsvMenu,
     overlay_input: Entity<InputState>,
     overlay_selected_idx: usize,
@@ -300,6 +312,7 @@ impl QpeekWorkspaceView {
             sidebar_scroll_handle: ScrollHandle::new(),
             tab_order: Vec::new(),
             tab_scroll_handle: ScrollHandle::new(),
+            last_tab_count: 0,
             panels_by_key: HashMap::new(),
             active_key: None,
             tracked_stamps: HashMap::new(),
@@ -317,6 +330,7 @@ impl QpeekWorkspaceView {
             active_overlay: ActiveOverlay::None,
             options_menu_open: false,
             help_menu_open: false,
+            tabs_menu_open: false,
             csv_menu: ActiveCsvMenu::None,
             overlay_input,
             overlay_selected_idx: 0,
@@ -373,6 +387,7 @@ impl QpeekWorkspaceView {
 
     fn select_tab_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
         self.csv_menu = ActiveCsvMenu::None;
+        self.tabs_menu_open = false;
         if let Some(key) = self.tab_order.get(index).cloned() {
             if let Some(panel) = self.panels_by_key.get(&key) {
                 self.active_tab = panel.read(cx).active_view();
@@ -380,9 +395,49 @@ impl QpeekWorkspaceView {
                     self.selected_node_id = Some(node_id);
                 }
                 self.active_key = Some(key);
+                self.tab_scroll_handle.scroll_to_item(index);
                 cx.notify();
             }
         }
+    }
+
+    fn step_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.tab_order.len();
+        if len <= 1 {
+            return;
+        }
+        let cur_ix = self
+            .active_key
+            .as_ref()
+            .and_then(|ak| self.tab_order.iter().position(|k| k == ak))
+            .unwrap_or(0);
+        let next_ix = ((cur_ix as isize + delta).rem_euclid(len as isize)) as usize;
+        self.select_tab_by_index(next_ix, cx);
+    }
+
+    fn scroll_or_step_tabs(&mut self, dir: isize, cx: &mut Context<Self>) {
+        self.tabs_menu_open = false;
+        let max_x = f32::from(self.tab_scroll_handle.max_offset().x).max(0.0);
+        let cur = self.tab_scroll_handle.offset();
+        let cur_x = f32::from(cur.x);
+
+        if max_x > 1.0 {
+            let vp_w = f32::from(self.tab_scroll_handle.bounds().size.width);
+            let step = if vp_w > 120.0 { vp_w * 0.65 } else { 220.0 };
+            if dir < 0 && cur_x < -0.5 {
+                let next_x = (cur_x + step).min(0.0);
+                self.tab_scroll_handle.set_offset(point(px(next_x), cur.y));
+                cx.notify();
+                return;
+            }
+            if dir > 0 && (-cur_x) < (max_x - 0.5) {
+                let next_x = (cur_x - step).max(-max_x);
+                self.tab_scroll_handle.set_offset(point(px(next_x), cur.y));
+                cx.notify();
+                return;
+            }
+        }
+        self.step_active_tab(dir, cx);
     }
 
     fn apply_active_csv_override(&mut self, next: CsvDialectOverride, cx: &mut Context<Self>) {
@@ -584,6 +639,9 @@ impl QpeekWorkspaceView {
                     path: address.file_path.clone(),
                 });
             }
+            if let Some(existing_ix) = self.tab_order.iter().position(|k| k == &key) {
+                self.tab_scroll_handle.scroll_to_item(existing_ix);
+            }
             self.active_key = Some(key);
             self.active_tab = existing.read(cx).active_view();
             cx.notify();
@@ -646,10 +704,12 @@ impl QpeekWorkspaceView {
             )
         });
 
+        let new_ix = self.tab_order.len();
         self.tab_order.push(key.clone());
         self.panels_by_key.insert(key.clone(), panel.clone());
         self.active_key = Some(key);
         self.active_tab = WorkspaceViewTab::Table;
+        self.tab_scroll_handle.scroll_to_item(new_ix);
         self.dispatch_fast_open_for_panel(&panel, address, tree_request_id, cx);
         cx.notify();
     }
@@ -1146,6 +1206,7 @@ impl QpeekWorkspaceView {
         if self.tab_order.is_empty() {
             self.active_key = None;
             self.active_tab = WorkspaceViewTab::Table;
+            self.tabs_menu_open = false;
         } else if self.active_key.as_ref() == Some(key) {
             let next_ix = removed_pos.unwrap_or(0).min(self.tab_order.len() - 1);
             let next_key = self.tab_order[next_ix].clone();
@@ -1156,8 +1217,55 @@ impl QpeekWorkspaceView {
                 self.selected_node_id = Some(node_id);
             }
             self.active_key = Some(next_key);
+            self.tab_scroll_handle.scroll_to_item(next_ix);
         }
         self.status_message = "Closed tab · cache released · 0 handles held".to_string();
+        cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs_menu_open = false;
+        let Some(active) = self.active_key.clone() else {
+            return;
+        };
+        let to_close: Vec<TabKey> = self
+            .tab_order
+            .iter()
+            .filter(|k| *k != &active)
+            .cloned()
+            .collect();
+        let closed_count = to_close.len();
+        for key in to_close {
+            self.panels_by_key.remove(&key);
+            self.tab_order.retain(|k| k != &key);
+            self.evict_file_cache_if_unused(&key.file_path);
+        }
+        if closed_count > 0 {
+            self.focus_handle.focus(window, cx);
+            self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.status_message =
+                format!("Closed {closed_count} other tab(s) · cache released · 0 handles held");
+            cx.notify();
+        }
+    }
+
+    fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs_menu_open = false;
+        if self.tab_order.is_empty() {
+            return;
+        }
+        let closed_count = self.tab_order.len();
+        let keys: Vec<TabKey> = self.tab_order.drain(..).collect();
+        self.panels_by_key.clear();
+        for key in &keys {
+            self.evict_file_cache_if_unused(&key.file_path);
+        }
+        self.active_key = None;
+        self.active_tab = WorkspaceViewTab::Table;
+        self.focus_handle.focus(window, cx);
+        self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.status_message =
+            format!("Closed all {closed_count} tab(s) · cache released · 0 handles held");
         cx.notify();
     }
 
@@ -1242,6 +1350,7 @@ impl QpeekWorkspaceView {
         self.tab_order.clear();
         self.panels_by_key.clear();
         self.active_key = None;
+        self.tabs_menu_open = false;
         self.active_tab = WorkspaceViewTab::Table;
         self.tracked_stamps.clear();
         self.modified_files.clear();
@@ -1288,6 +1397,7 @@ impl QpeekWorkspaceView {
         }
         self.options_menu_open = false;
         self.help_menu_open = false;
+        self.tabs_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         self.active_overlay = overlay;
         self.overlay_selected_idx = 0;
@@ -1314,6 +1424,7 @@ impl QpeekWorkspaceView {
         }
         self.options_menu_open = false;
         self.help_menu_open = false;
+        self.tabs_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         self.active_overlay = ActiveOverlay::UnlockDatabase;
         self.unlock_target_path = Some(path);
@@ -1370,6 +1481,7 @@ impl QpeekWorkspaceView {
     fn open_file_associations_modal(&mut self, cx: &mut Context<Self>) {
         self.options_menu_open = false;
         self.help_menu_open = false;
+        self.tabs_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         let status = file_assoc::inspect_associations();
         self.assoc_selected_groups = status.initial_selected_groups();
@@ -1430,10 +1542,13 @@ impl QpeekWorkspaceView {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_menu =
-            self.options_menu_open || self.help_menu_open || self.csv_menu != ActiveCsvMenu::None;
+        let had_menu = self.options_menu_open
+            || self.help_menu_open
+            || self.tabs_menu_open
+            || self.csv_menu != ActiveCsvMenu::None;
         self.options_menu_open = false;
         self.help_menu_open = false;
+        self.tabs_menu_open = false;
         self.csv_menu = ActiveCsvMenu::None;
         if self.active_overlay == ActiveOverlay::UnlockDatabase {
             self.unlock_password_input.update(cx, |inp, cx| {
@@ -1627,7 +1742,7 @@ impl QpeekWorkspaceView {
         cx.notify();
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, scale_factor: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab;
         let raw_mode = self.format_opts.raw_mode;
         let tz = self.format_opts.timezone;
@@ -1643,7 +1758,12 @@ impl QpeekWorkspaceView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .child(img(app_brand_icon_sm()).w(px(20.0)).h(px(20.0)).flex_shrink_0())
+                    .child(
+                        img(app_brand_icon_for_logical_px(20.0, scale_factor))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         Button::new("open-files-btn")
                             .xsmall()
@@ -1700,6 +1820,7 @@ impl QpeekWorkspaceView {
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.csv_menu = ActiveCsvMenu::None;
                             this.help_menu_open = false;
+                            this.tabs_menu_open = false;
                             this.options_menu_open = !this.options_menu_open;
                             cx.notify();
                         }))
@@ -1716,6 +1837,7 @@ impl QpeekWorkspaceView {
                         btn.on_click(cx.listener(|this, _, _, cx| {
                             this.csv_menu = ActiveCsvMenu::None;
                             this.options_menu_open = false;
+                            this.tabs_menu_open = false;
                             this.help_menu_open = !this.help_menu_open;
                             cx.notify();
                         }))
@@ -1816,6 +1938,7 @@ impl QpeekWorkspaceView {
                             el.child(enc_btn.on_click(cx.listener(|this, _, _, cx| {
                                 this.options_menu_open = false;
                                 this.help_menu_open = false;
+                                this.tabs_menu_open = false;
                                 this.csv_menu = if this.csv_menu == ActiveCsvMenu::Encoding {
                                     ActiveCsvMenu::None
                                 } else {
@@ -1826,6 +1949,7 @@ impl QpeekWorkspaceView {
                             .child(sep_btn.on_click(cx.listener(|this, _, _, cx| {
                                 this.options_menu_open = false;
                                 this.help_menu_open = false;
+                                this.tabs_menu_open = false;
                                 this.csv_menu = if this.csv_menu == ActiveCsvMenu::Delimiter {
                                     ActiveCsvMenu::None
                                 } else {
@@ -2133,7 +2257,7 @@ impl QpeekWorkspaceView {
             })
     }
 
-    fn render_center_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_center_workspace(&self, scale_factor: f32, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.tab_order.is_empty() {
             let theme = cx.theme();
             let primary = theme.primary;
@@ -2179,9 +2303,16 @@ impl QpeekWorkspaceView {
                                 .text_color(primary)
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
+                                .flex_shrink_0()
                                 .child(badge),
                         )
-                        .child(div().text_xs().child(title));
+                        .child(
+                            div()
+                                .max_w(px(164.0))
+                                .truncate()
+                                .text_xs()
+                                .child(title),
+                        );
 
                     if is_modified {
                         label = label.child(
@@ -2219,21 +2350,91 @@ impl QpeekWorkspaceView {
                 .active_panel()
                 .or_else(|| self.tab_order.first().and_then(|k| self.panels_by_key.get(k).cloned()));
 
+            let tab_count = self.tab_order.len();
+            let border_color = theme.border;
+            let tab_bar_bg = theme.tab_bar;
+            let tabs_menu_open = self.tabs_menu_open;
+            let max_scroll_x = f32::from(self.tab_scroll_handle.max_offset().x);
+            let cur_scroll_x = f32::from(self.tab_scroll_handle.offset().x);
+            let can_scroll_left = max_scroll_x > 1.0 && cur_scroll_x < -0.5;
+            let can_scroll_right = max_scroll_x > 1.0 && (-cur_scroll_x) < (max_scroll_x - 0.5);
+
+            let tab_bar = TabBar::new("qpeek-workspace-tabs")
+                .track_scroll(&self.tab_scroll_handle)
+                .selected_index(active_ix)
+                .on_click(cx.listener(|this, ix: &usize, _window, cx| {
+                    this.select_tab_by_index(*ix, cx);
+                }))
+                .children(tabs)
+                .when(tab_count > 1, |bar| {
+                    let left_btn = Button::new("tab-scroll-left")
+                        .xsmall()
+                        .label("‹")
+                        .tooltip("Scroll Tabs Left / Previous Tab (Ctrl+Shift+Tab)");
+                    let left_btn = if can_scroll_left {
+                        left_btn.outline()
+                    } else {
+                        left_btn.ghost()
+                    };
+
+                    let right_btn = Button::new("tab-scroll-right")
+                        .xsmall()
+                        .label("›")
+                        .tooltip("Scroll Tabs Right / Next Tab (Ctrl+Tab)");
+                    let right_btn = if can_scroll_right {
+                        right_btn.outline()
+                    } else {
+                        right_btn.ghost()
+                    };
+
+                    let list_btn = Button::new("tab-list-menu-btn")
+                        .xsmall()
+                        .label(if tabs_menu_open {
+                            format!("{tab_count} ▴")
+                        } else {
+                            format!("{tab_count} ▾")
+                        })
+                        .tooltip("All Open Tabs & Bulk Close");
+                    let list_btn = if tabs_menu_open {
+                        list_btn.primary()
+                    } else {
+                        list_btn.ghost()
+                    };
+
+                    bar.suffix(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .px_1p5()
+                            .h_full()
+                            .bg(tab_bar_bg)
+                            .border_l_1()
+                            .border_color(border_color)
+                            .flex_shrink_0()
+                            .child(left_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll_or_step_tabs(-1, cx);
+                            })))
+                            .child(right_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll_or_step_tabs(1, cx);
+                            })))
+                            .child(list_btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.options_menu_open = false;
+                                this.help_menu_open = false;
+                                this.csv_menu = ActiveCsvMenu::None;
+                                this.tabs_menu_open = !this.tabs_menu_open;
+                                cx.notify();
+                            }))),
+                    )
+                });
+
             return div()
                 .flex_1()
                 .h_full()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(
-                    TabBar::new("qpeek-workspace-tabs")
-                        .track_scroll(&self.tab_scroll_handle)
-                        .selected_index(active_ix)
-                        .on_click(cx.listener(|this, ix: &usize, _window, cx| {
-                            this.select_tab_by_index(*ix, cx);
-                        }))
-                        .children(tabs),
-                )
+                .child(tab_bar)
                 .child(
                     div()
                         .flex_1()
@@ -2287,7 +2488,12 @@ impl QpeekWorkspaceView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(img(app_brand_icon_md()).w(px(48.0)).h(px(48.0)).flex_shrink_0())
+                            .child(
+                                img(app_brand_icon_for_logical_px(48.0, scale_factor))
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .text_lg()
@@ -2355,7 +2561,7 @@ impl QpeekWorkspaceView {
             .into_any_element()
     }
 
-    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_overlay(&self, scale_factor: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.active_overlay == ActiveOverlay::None {
             return None;
         }
@@ -3216,7 +3422,12 @@ impl QpeekWorkspaceView {
                             .flex()
                             .items_center()
                             .gap_3p5()
-                            .child(img(app_brand_icon_lg()).w(px(64.0)).h(px(64.0)).flex_shrink_0())
+                            .child(
+                                img(app_brand_icon_for_logical_px(64.0, scale_factor))
+                                    .w(px(64.0))
+                                    .h(px(64.0))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -3895,6 +4106,253 @@ impl QpeekWorkspaceView {
         )
     }
 
+    fn render_tabs_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.tabs_menu_open || self.tab_order.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let card_bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let fg_muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let list_hover = theme.list_hover;
+        let list_active = theme.list_active;
+        let mono_font = theme.mono_font_family.clone();
+
+        let tab_count = self.tab_order.len();
+        let items: Vec<AnyElement> = self
+            .tab_order
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, key)| {
+                let panel = self.panels_by_key.get(key)?;
+                let p = panel.read(cx);
+                let addr = p.address();
+                let badge = addr.format_badge();
+                let title = addr.display_title();
+                let file_hint = addr
+                    .file_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|fname| *fname != title)
+                    .map(|s| s.to_string());
+                let is_active = self.active_key.as_ref() == Some(key);
+                let is_modified = p.is_externally_modified();
+                let key_for_close = key.clone();
+
+                Some(
+                    div()
+                        .id(("open-tabs-menu-row", ix))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            list_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(move |s| s.bg(list_hover))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.select_tab_by_index(ix, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .text_xs()
+                                        .text_color(primary)
+                                        .flex_shrink_0()
+                                        .child(if is_active { "✓" } else { "" }),
+                                )
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .bg(primary.opacity(0.16))
+                                        .text_color(primary)
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .flex_shrink_0()
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active { primary } else { fg })
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .when_some(file_hint, |el, hint| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_muted)
+                                                    .truncate()
+                                                    .child(hint),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .when(is_modified, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(rgb(0xf59e0b)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("open-tabs-menu-close", ix))
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .hover(move |s| s.bg(border).text_color(fg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab_by_key(&key_for_close, window, cx);
+                                        }))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child("×"),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("qpeek-tabs-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.tabs_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(66.0))
+                        .right(px(8.0))
+                        .w(px(340.0))
+                        .max_h(px(440.0))
+                        .rounded(px(6.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .p_1p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!("Open Tabs ({tab_count})")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .child("Ctrl+Tab · Wheel Scroll"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("open-tabs-menu-scroll")
+                                .max_h(px(330.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .children(items),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_1()
+                                .px_1()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    Button::new("tabs-menu-close-others")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(tab_count <= 1)
+                                        .label("Close Others")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_other_tabs(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("tabs-menu-close-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Close All Tabs")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_all_tabs(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border_color = theme.border;
@@ -4024,8 +4482,14 @@ impl Render for QpeekWorkspaceView {
         let cur_h = f32::from(vp.height);
         if (cur_w - self.last_viewport_size.0).abs() > 2.0
             || (cur_h - self.last_viewport_size.1).abs() > 2.0
+            || self.tab_order.len() != self.last_tab_count
         {
             self.last_viewport_size = (cur_w, cur_h);
+            self.last_tab_count = self.tab_order.len();
+            let view = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
         }
         let is_active = window.is_window_active();
         if is_active && !self.window_active && !self.tracked_stamps.is_empty() {
@@ -4047,6 +4511,7 @@ impl Render for QpeekWorkspaceView {
             self.active_overlay == ActiveOverlay::None && self.active_tab == WorkspaceViewTab::Table;
         let quick_switcher_active = self.active_overlay == ActiveOverlay::QuickSwitcher;
 
+        let scale_factor = window.scale_factor();
         let theme = cx.theme();
         let bg = theme.background;
         let fg = theme.foreground;
@@ -4082,6 +4547,12 @@ impl Render for QpeekWorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
                 this.close_active_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _window, cx| {
+                this.step_active_tab(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _window, cx| {
+                this.step_active_tab(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &QuickSwitcher, window, cx| {
                 this.open_overlay(ActiveOverlay::QuickSwitcher, window, cx);
@@ -4157,20 +4628,46 @@ impl Render for QpeekWorkspaceView {
                     panel.update(cx, |p, cx| p.navigate_rows(-30, cx));
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(scale_factor, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_center_workspace(cx)),
+                    .child(self.render_center_workspace(scale_factor, cx)),
             )
             .child(self.render_status_bar(cx))
             .children(self.render_options_menu(cx))
             .children(self.render_help_menu(cx))
+            .children(self.render_tabs_menu(cx))
                     .children(self.render_csv_menu(cx))
-                    .children(self.render_overlay(cx)),
+                    .children(self.render_overlay(scale_factor, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_brand_icon_bucket;
+
+    #[test]
+    fn brand_icon_bucket_matches_windows_dpi_1_to_1() {
+        // 20px TitleBar icon across 100%, 125%, 150%, 175%, 200% Windows DPI
+        assert_eq!(select_brand_icon_bucket(20.0, 1.0), 20);
+        assert_eq!(select_brand_icon_bucket(20.0, 1.25), 25);
+        assert_eq!(select_brand_icon_bucket(20.0, 1.5), 30);
+        assert_eq!(select_brand_icon_bucket(20.0, 1.75), 35);
+        assert_eq!(select_brand_icon_bucket(20.0, 2.0), 40);
+
+        // 48px Welcome & 64px About icons across standard Windows DPI scales
+        assert_eq!(select_brand_icon_bucket(48.0, 1.0), 48);
+        assert_eq!(select_brand_icon_bucket(48.0, 1.25), 60);
+        assert_eq!(select_brand_icon_bucket(48.0, 1.5), 72);
+        assert_eq!(select_brand_icon_bucket(48.0, 2.0), 96);
+        assert_eq!(select_brand_icon_bucket(64.0, 1.0), 64);
+        assert_eq!(select_brand_icon_bucket(64.0, 1.25), 80);
+        assert_eq!(select_brand_icon_bucket(64.0, 1.5), 96);
+        assert_eq!(select_brand_icon_bucket(64.0, 2.0), 128);
     }
 }
