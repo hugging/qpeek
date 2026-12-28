@@ -3638,6 +3638,18 @@ impl QpeekWorkspaceView {
                                             .text_color(fg)
                                             .child("bwq"),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(div().text_color(fg_muted).child("License"))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_color(fg)
+                                            .child("AGPLNC-1.0"),
+                                    ),
                             ),
                     )
                     .child(

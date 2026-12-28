@@ -148,6 +148,8 @@ qpeek/
 
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+Licensed under the [Affero Copyleft + No Claude License v1.0 (`AGPLNC-1.0`)](LICENSE) (`SPDX-License-Identifier: LicenseRef-AGPLNC-1.0` · [specification](https://github.com/hugging/agplnc)).
+
+Third-party permissive library notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Copyright © 2026 **bwq**.
