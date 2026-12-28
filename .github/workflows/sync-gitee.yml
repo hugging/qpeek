@@ -2,17 +2,41 @@ name: Sync Code to Gitee
 
 on:
   push:
-    branches: [ "main" ] # 如果是 master 分支请改为 master
-    tags: [ "v*" ]       # 推送版本号标签时也同步过去
+    branches: [ "main" ]
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitee-code
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Mirror to Gitee
-        uses: wearerequired/git-mirror-action@master
+      - name: Mirror branches and tags to Gitee
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
-        with:
-          source-repo: "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/hugging/qpeek.git"
-          destination-repo: "git@gitee.com:hugging/qpeek.git"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+          GITEE_REPO_URL: git@gitee.com:hugging/qpeek.git
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$GITEE_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_gitee
+          chmod 600 ~/.ssh/id_gitee
+          ssh-keyscan -t ed25519,rsa,ecdsa gitee.com >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 644 ~/.ssh/known_hosts
+          [ -s ~/.ssh/known_hosts ] || { echo "Failed to fetch Gitee SSH host keys" >&2; exit 1; }
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          rm -rf /tmp/qpeek-mirror.git
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --bare "https://github.com/${{ github.repository }}.git" /tmp/qpeek-mirror.git
+
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_gitee -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git -C /tmp/qpeek-mirror.git push --force "$GITEE_REPO_URL" \
+              "refs/heads/*:refs/heads/*" \
+              "refs/tags/*:refs/tags/*"
+          rm -rf /tmp/qpeek-mirror.git ~/.ssh/id_gitee

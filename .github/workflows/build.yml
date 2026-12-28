@@ -24,12 +24,58 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = if (Test-Path $vswhere) {
+            & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          }
+          $vcvars = if ($vsPath) { Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat" }
+          if (-not $vcvars -or -not (Test-Path $vcvars)) {
+            $vcvars = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $vcvars -or -not (Test-Path $vcvars)) {
+            throw "Visual Studio with MSVC x64 tools (vcvars64.bat) not found"
+          }
+
+          $oldEnv = @{}
+          Get-ChildItem Env: | ForEach-Object { $oldEnv[$_.Name.ToUpperInvariant()] = $_.Value }
+          $oldPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p) { [void]$oldPathSet.Add($p.TrimEnd('\')) }
+          }
+
+          $tmpCmd = Join-Path $env:RUNNER_TEMP "vcvars-env.cmd"
+          "@echo off`r`ncall `"$vcvars`" > nul || exit /b 1`r`nset" | Set-Content -Path $tmpCmd -Encoding ascii
+          $lines = & cmd.exe /d /c $tmpCmd
+          $rc = $LASTEXITCODE
+          Remove-Item -Force $tmpCmd -ErrorAction SilentlyContinue
+          if ($rc -ne 0) { throw "vcvars64.bat failed with exit code $rc" }
+
+          $addedPathCount = 0
+          $updatedEnvCount = 0
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name = $matches[1]
+              $value = $matches[2]
+              $upper = $name.ToUpperInvariant()
+              if ($upper -eq 'PATH') {
+                $newPaths = @($value -split ';' | Where-Object { $_ -and -not $oldPathSet.Contains($_.TrimEnd('\')) })
+                if ($newPaths.Count -gt 0) {
+                  $newPaths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                  $addedPathCount = $newPaths.Count
+                }
+              } elseif ($upper -ne 'PROMPT' -and (-not $oldEnv.ContainsKey($upper) -or $oldEnv[$upper] -ne $value)) {
+                "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                $updatedEnvCount++
+              }
+            }
+          }
+          Write-Host "Initialized MSVC x64 from $vcvars ($updatedEnvCount env vars updated, $addedPathCount PATH entries added)"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -104,7 +150,7 @@ jobs:
           }
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: qpeek-windows-x64-releases
           path: |
@@ -114,7 +160,7 @@ jobs:
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
@@ -129,7 +175,7 @@ jobs:
 
     steps:
       - name: Download Windows build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: qpeek-windows-x64-releases
           path: dist
@@ -139,6 +185,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           BODY=$(gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" --json body --jq .body)
           if [ -z "$BODY" ]; then
             BODY="自动同步自 GitHub Release (${{ github.ref_name }})"
@@ -149,23 +196,104 @@ jobs:
             echo "EOF_RELEASE_NOTES"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Mirror Tag to Gitee
-        uses: wearerequired/git-mirror-action@master
+      - name: Mirror branches and tags to Gitee
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
-        with:
-          source-repo: "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/hugging/qpeek.git"
-          destination-repo: "git@gitee.com:hugging/qpeek.git"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_PRIVATE_KEY: ${{ secrets.GITEE_PRIVATE_KEY }}
+          GITEE_REPO_URL: git@gitee.com:hugging/qpeek.git
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$GITEE_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_gitee
+          chmod 600 ~/.ssh/id_gitee
+          ssh-keyscan -t ed25519,rsa,ecdsa gitee.com >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 644 ~/.ssh/known_hosts
+          [ -s ~/.ssh/known_hosts ] || { echo "Failed to fetch Gitee SSH host keys" >&2; exit 1; }
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          rm -rf /tmp/qpeek-mirror.git
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --bare "https://github.com/${{ github.repository }}.git" /tmp/qpeek-mirror.git
+
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/id_gitee -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git -C /tmp/qpeek-mirror.git push --force "$GITEE_REPO_URL" \
+              "refs/heads/*:refs/heads/*" \
+              "refs/tags/*:refs/tags/*"
+          rm -rf /tmp/qpeek-mirror.git ~/.ssh/id_gitee
 
       - name: Publish Gitee Release
-        uses: yanglbme/gitee-release-action@v1.0.2
-        with:
-          gitee_owner: hugging
-          gitee_repo: qpeek
-          gitee_token: ${{ secrets.GITEE_TOKEN }}
-          tag_name: ${{ github.ref_name }}
-          release_title: Release ${{ github.ref_name }}
-          release_body: ${{ steps.gh_release.outputs.body }}
-          files: |
-            dist/qpeek-windows-x64-lite.zip
-            dist/qpeek-windows-x64-full.zip
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: hugging
+          GITEE_REPO: qpeek
+          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_BODY: ${{ steps.gh_release.outputs.body }}
+        run: |
+          set -euo pipefail
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          TMP_BODY=$(mktemp)
+          trap 'rm -f "$TMP_BODY"' EXIT
+
+          # 1. Delete existing Gitee Release on the same tag so re-releases overwrite cleanly
+          HTTP_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+            -G "${API}/releases/tags/${TAG_NAME}" \
+            --data-urlencode "access_token=${GITEE_TOKEN}")
+          if [ "$HTTP_CODE" = "200" ]; then
+            EXISTING_ID=$(jq -r '.id // empty' "$TMP_BODY")
+            if [ -n "$EXISTING_ID" ]; then
+              echo "Deleting existing Gitee release (id=${EXISTING_ID}) for ${TAG_NAME}..."
+              DEL_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+                -X DELETE -G "${API}/releases/${EXISTING_ID}" \
+                --data-urlencode "access_token=${GITEE_TOKEN}")
+              if [[ ! "$DEL_CODE" =~ ^2 ]]; then
+                echo "Failed to delete existing Gitee release (HTTP ${DEL_CODE}): $(cat "$TMP_BODY")" >&2
+                exit 1
+              fi
+            fi
+          elif [ "$HTTP_CODE" != "404" ]; then
+            echo "Unexpected HTTP ${HTTP_CODE} querying Gitee release for ${TAG_NAME}: $(cat "$TMP_BODY")" >&2
+            exit 1
+          fi
+
+          # 2. Create Gitee Release
+          PAYLOAD=$(jq -n \
+            --arg token "$GITEE_TOKEN" \
+            --arg tag "$TAG_NAME" \
+            --arg name "Release ${TAG_NAME}" \
+            --arg body "$RELEASE_BODY" \
+            '{access_token: $token, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
+
+          CREATE_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+            -X POST "${API}/releases" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+          if [[ ! "$CREATE_CODE" =~ ^2 ]]; then
+            echo "Failed to create Gitee Release (HTTP ${CREATE_CODE}): $(cat "$TMP_BODY")" >&2
+            exit 1
+          fi
+          RELEASE_ID=$(jq -r '.id // empty' "$TMP_BODY")
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Gitee Release response missing id: $(cat "$TMP_BODY")" >&2
+            exit 1
+          fi
+          echo "Created Gitee release id=${RELEASE_ID} for ${TAG_NAME}"
+
+          # 3. Upload Lite and Full ZIP archives and verify each upload
+          for FILE in dist/qpeek-windows-x64-lite.zip dist/qpeek-windows-x64-full.zip; do
+            [ -f "$FILE" ] || { echo "Missing artifact: $FILE" >&2; exit 1; }
+            echo "Uploading $(basename "$FILE")..."
+            UP_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+              -X POST "${API}/releases/${RELEASE_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" \
+              -F "file=@${FILE}")
+            if [[ ! "$UP_CODE" =~ ^2 ]]; then
+              echo "Failed to upload ${FILE} (HTTP ${UP_CODE}): $(cat "$TMP_BODY")" >&2
+              exit 1
+            fi
+            ATTACH_NAME=$(jq -r '.name // .id // empty' "$TMP_BODY")
+            if [ -z "$ATTACH_NAME" ]; then
+              echo "Upload response missing attachment metadata for ${FILE}: $(cat "$TMP_BODY")" >&2
+              exit 1
+            fi
+            echo "Uploaded attachment: ${ATTACH_NAME}"
+          done
