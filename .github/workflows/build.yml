@@ -278,22 +278,85 @@ jobs:
           fi
           echo "Created Gitee release id=${RELEASE_ID} for ${TAG_NAME}"
 
-          # 3. Upload Lite and Full ZIP archives and verify each upload
+          # 3. Upload Lite and Full ZIP archives in parallel with keepalive & smart retry
+          upload_attachment() {
+            local file="$1"
+            local base
+            base=$(basename "$file")
+            local tmp_body
+            tmp_body=$(mktemp)
+            local max_attempts=5
+
+            for attempt in $(seq 1 "$max_attempts"); do
+              echo "[${base}] Uploading (attempt ${attempt}/${max_attempts})..."
+              set +e
+              local up_code
+              up_code=$(curl -sS --http1.1 -H "Expect:" \
+                --connect-timeout 30 --keepalive-time 30 \
+                --speed-limit 1024 --speed-time 180 \
+                -o "$tmp_body" -w "%{http_code}" \
+                -X POST "${API}/releases/${RELEASE_ID}/attach_files" \
+                -F "access_token=${GITEE_TOKEN}" \
+                -F "file=@${file}")
+              local curl_rc=$?
+              set -e
+
+              if [ "$curl_rc" -eq 0 ] && [[ "$up_code" =~ ^2 ]]; then
+                local attach_name
+                attach_name=$(jq -r '.name // .id // empty' "$tmp_body" 2>/dev/null || true)
+                if [ -n "$attach_name" ]; then
+                  echo "[${base}] Uploaded attachment: ${attach_name}"
+                  rm -f "$tmp_body"
+                  return 0
+                fi
+                echo "[${base}] Upload returned HTTP ${up_code} without attachment metadata: $(head -c 300 "$tmp_body" 2>/dev/null || true)" >&2
+              else
+                echo "[${base}] Attempt ${attempt}/${max_attempts} failed (curl_rc=${curl_rc}, http=${up_code:-none}): $(head -c 300 "$tmp_body" 2>/dev/null || true)" >&2
+                # Verify if Gitee already saved the attachment before a late response timeout (e.g. curl 56/52/28)
+                set +e
+                local chk_code
+                chk_code=$(curl -sS --connect-timeout 20 --max-time 30 \
+                  -o "$tmp_body" -w "%{http_code}" \
+                  -G "${API}/releases/tags/${TAG_NAME}" \
+                  --data-urlencode "access_token=${GITEE_TOKEN}")
+                local chk_rc=$?
+                set -e
+                if [ "$chk_rc" -eq 0 ] && [ "$chk_code" = "200" ]; then
+                  local cur_assets
+                  cur_assets=$(jq -r '.assets[]?.name // empty' "$tmp_body" 2>/dev/null || true)
+                  if [ -n "$cur_assets" ] && grep -Fxq "$base" <<< "$cur_assets"; then
+                    echo "[${base}] Confirmed present on Gitee release despite transfer error!"
+                    rm -f "$tmp_body"
+                    return 0
+                  fi
+                fi
+              fi
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                local backoff=$((attempt * 15))
+                echo "[${base}] Retrying in ${backoff}s..."
+                sleep "$backoff"
+              fi
+            done
+
+            rm -f "$tmp_body"
+            return 1
+          }
+
+          PIDS=()
+          NAMES=()
           for FILE in dist/qpeek-windows-x64-lite.zip dist/qpeek-windows-x64-full.zip; do
             [ -f "$FILE" ] || { echo "Missing artifact: $FILE" >&2; exit 1; }
-            echo "Uploading $(basename "$FILE")..."
-            UP_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
-              -X POST "${API}/releases/${RELEASE_ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" \
-              -F "file=@${FILE}")
-            if [[ ! "$UP_CODE" =~ ^2 ]]; then
-              echo "Failed to upload ${FILE} (HTTP ${UP_CODE}): $(cat "$TMP_BODY")" >&2
-              exit 1
-            fi
-            ATTACH_NAME=$(jq -r '.name // .id // empty' "$TMP_BODY")
-            if [ -z "$ATTACH_NAME" ]; then
-              echo "Upload response missing attachment metadata for ${FILE}: $(cat "$TMP_BODY")" >&2
-              exit 1
-            fi
-            echo "Uploaded attachment: ${ATTACH_NAME}"
+            upload_attachment "$FILE" &
+            PIDS+=($!)
+            NAMES+=("$(basename "$FILE")")
           done
+
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            if ! wait "${PIDS[$i]}"; then
+              echo "Failed to upload ${NAMES[$i]} after all retries" >&2
+              FAILED=1
+            fi
+          done
+          [ "$FAILED" -eq 0 ] || exit 1

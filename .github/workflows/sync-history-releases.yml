@@ -12,8 +12,12 @@ permissions:
   contents: read
 
 jobs:
-  migrate-releases:
+  plan:
+    name: Mirror Repo & Plan Missing Releases
     runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.discover.outputs.tags }}
+      has_tags: ${{ steps.discover.outputs.has_tags }}
     steps:
       - name: Mirror all branches and tags to Gitee
         env:
@@ -40,12 +44,99 @@ jobs:
               "refs/tags/*:refs/tags/*"
           rm -rf /tmp/qpeek-mirror.git ~/.ssh/id_gitee
 
-      - name: Migrate missing or incomplete GitHub Releases to Gitee
+      - name: Discover missing or incomplete GitHub Releases
+        id: discover
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_OWNER: hugging
           GITEE_REPO: qpeek
+          FORCE_TAGS: ${{ inputs.force_tags }}
+        run: |
+          set -euo pipefail
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          TMP_BODY=$(mktemp)
+          trap 'rm -f "$TMP_BODY"' EXIT
+
+          is_forced_tag() {
+            local needle="$1"
+            [ -n "$FORCE_TAGS" ] || return 1
+            local cleaned=",$(echo "$FORCE_TAGS" | tr -d ' '),"
+            [[ "$cleaned" == *",${needle},"* ]]
+          }
+
+          # 按时间从新到旧扫描，优先同步最新版本
+          TAGS=$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName')
+          MISSING_JSON="[]"
+
+          for TAG in $TAGS; do
+            GH_ASSETS=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
+            HTTP_CODE=$(curl -sS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 30 \
+              -o "$TMP_BODY" -w "%{http_code}" \
+              -G "${API}/releases/tags/${TAG}" \
+              --data-urlencode "access_token=${GITEE_TOKEN}")
+
+            EXISTING_ID=""
+            EXISTING_ASSETS=""
+            if [ "$HTTP_CODE" = "200" ]; then
+              EXISTING_ID=$(jq -r '.id // empty' "$TMP_BODY" 2>/dev/null || true)
+              EXISTING_ASSETS=$(jq -r '.assets[]?.name // empty' "$TMP_BODY" 2>/dev/null || true)
+            elif [ "$HTTP_CODE" != "404" ]; then
+              echo "查询 Gitee Release 失败 (${TAG}, HTTP ${HTTP_CODE}): $(head -c 300 "$TMP_BODY")" >&2
+              exit 1
+            fi
+
+            if [ -n "$EXISTING_ID" ] && ! is_forced_tag "$TAG"; then
+              MISSING_COUNT=0
+              while IFS= read -r ASSET_NAME; do
+                [ -n "$ASSET_NAME" ] || continue
+                if ! grep -Fxq "$ASSET_NAME" <<< "$EXISTING_ASSETS"; then
+                  MISSING_COUNT=$((MISSING_COUNT + 1))
+                fi
+              done <<< "$GH_ASSETS"
+
+              if [ "$MISSING_COUNT" -eq 0 ]; then
+                echo "[SKIP] ${TAG} 已存在且附件完整 (id=${EXISTING_ID})"
+                continue
+              fi
+              echo "[QUEUE] ${TAG} 已存在 (id=${EXISTING_ID})，缺少 ${MISSING_COUNT} 个附件"
+            elif [ -n "$EXISTING_ID" ]; then
+              echo "[QUEUE] ${TAG} 在 force_tags 中，将强制重建 (old id=${EXISTING_ID})"
+            else
+              echo "[QUEUE] ${TAG} 在 Gitee 上不存在，将新建并上传附件"
+            fi
+
+            MISSING_JSON=$(jq -c --arg t "$TAG" '. + [$t]' <<< "$MISSING_JSON")
+          done
+
+          COUNT=$(jq 'length' <<< "$MISSING_JSON")
+          echo "Queued ${COUNT} tag(s): ${MISSING_JSON}"
+          echo "tags=${MISSING_JSON}" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_tags=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_tags=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync-tag:
+    name: Sync ${{ matrix.tag }}
+    needs: plan
+    if: needs.plan.outputs.has_tags == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        tag: ${{ fromJson(needs.plan.outputs.tags) }}
+
+    steps:
+      - name: Sync GitHub Release ${{ matrix.tag }} to Gitee
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: hugging
+          GITEE_REPO: qpeek
+          TAG_NAME: ${{ matrix.tag }}
           FORCE_TAGS: ${{ inputs.force_tags }}
         run: |
           set -euo pipefail
@@ -60,112 +151,158 @@ jobs:
             [[ "$cleaned" == *",${needle},"* ]]
           }
 
-          # 按时间从旧到新获取最多 100 个历史 Release 的 Tag
-          TAGS=$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq 'reverse | .[].tagName')
+          GH_JSON=$(gh release view "$TAG_NAME" --repo "${{ github.repository }}" --json name,body,assets)
+          NAME=$(jq -r '.name // empty' <<< "$GH_JSON")
+          BODY=$(jq -r '.body // empty' <<< "$GH_JSON")
+          GH_ASSETS=$(jq -r '.assets[].name' <<< "$GH_JSON")
+          [ -z "$NAME" ] && NAME="Release ${TAG_NAME}"
+          [ -z "$BODY" ] && BODY="Synced from GitHub Release (${TAG_NAME})"
 
-          for TAG in $TAGS; do
-            echo "========== 正在检查: $TAG =========="
-            GH_JSON=$(gh release view "$TAG" --repo "${{ github.repository }}" --json name,body,assets)
-            NAME=$(echo "$GH_JSON" | jq -r '.name // empty')
-            BODY=$(echo "$GH_JSON" | jq -r '.body // empty')
-            GH_ASSETS=$(echo "$GH_JSON" | jq -r '.assets[].name')
-            [ -z "$NAME" ] && NAME="Release $TAG"
-            [ -z "$BODY" ] && BODY="Synced from GitHub Release ($TAG)"
+          HTTP_CODE=$(curl -sS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 30 \
+            -o "$TMP_BODY" -w "%{http_code}" \
+            -G "${API}/releases/tags/${TAG_NAME}" \
+            --data-urlencode "access_token=${GITEE_TOKEN}")
 
-            HTTP_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
-              -G "${API}/releases/tags/${TAG}" \
-              --data-urlencode "access_token=${GITEE_TOKEN}")
-
-            RELEASE_ID=""
-            EXISTING_ASSETS=""
-
-            if [ "$HTTP_CODE" = "200" ]; then
-              EXISTING_ID=$(jq -r '.id // empty' "$TMP_BODY")
-              EXISTING_ASSETS=$(jq -r '.assets[]?.name // empty' "$TMP_BODY")
-
-              if is_forced_tag "$TAG"; then
-                echo "强制重建 Gitee Release: $TAG (old id=${EXISTING_ID})"
-                DEL_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+          RELEASE_ID=""
+          EXISTING_ASSETS=""
+          if [ "$HTTP_CODE" = "200" ]; then
+            EXISTING_ID=$(jq -r '.id // empty' "$TMP_BODY" 2>/dev/null || true)
+            if [ -n "$EXISTING_ID" ]; then
+              EXISTING_ASSETS=$(jq -r '.assets[]?.name // empty' "$TMP_BODY" 2>/dev/null || true)
+              if is_forced_tag "$TAG_NAME"; then
+                echo "强制删除旧 Gitee Release: ${TAG_NAME} (id=${EXISTING_ID})"
+                DEL_CODE=$(curl -sS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 30 \
+                  -o "$TMP_BODY" -w "%{http_code}" \
                   -X DELETE -G "${API}/releases/${EXISTING_ID}" \
                   --data-urlencode "access_token=${GITEE_TOKEN}")
                 if [[ ! "$DEL_CODE" =~ ^2 ]]; then
-                  echo "删除旧 Release 失败 (HTTP ${DEL_CODE}): $(cat "$TMP_BODY")" >&2
+                  echo "删除旧 Release 失败 (HTTP ${DEL_CODE}): $(head -c 300 "$TMP_BODY")" >&2
                   exit 1
                 fi
+                EXISTING_ASSETS=""
               else
-                # 检查是否已有全部 GitHub 附件
-                MISSING_COUNT=0
-                while IFS= read -r ASSET_NAME; do
-                  [ -n "$ASSET_NAME" ] || continue
-                  if ! grep -Fxq "$ASSET_NAME" <<< "$EXISTING_ASSETS"; then
-                    MISSING_COUNT=$((MISSING_COUNT + 1))
-                  fi
-                done <<< "$GH_ASSETS"
-
-                if [ "$MISSING_COUNT" -eq 0 ]; then
-                  echo "已存在且附件完整 (id=${EXISTING_ID})，跳过 $TAG"
-                  continue
-                fi
-                echo "发现已存在 Release (id=${EXISTING_ID}) 缺少 ${MISSING_COUNT} 个附件，补传缺失文件..."
                 RELEASE_ID="$EXISTING_ID"
+                echo "复用已有 Gitee Release: ${TAG_NAME} (id=${RELEASE_ID})"
               fi
-            elif [ "$HTTP_CODE" != "404" ]; then
-              echo "查询 Gitee Release 失败 (HTTP ${HTTP_CODE}): $(cat "$TMP_BODY")" >&2
+            fi
+          elif [ "$HTTP_CODE" != "404" ]; then
+            echo "查询 Gitee Release 失败 (HTTP ${HTTP_CODE}): $(head -c 300 "$TMP_BODY")" >&2
+            exit 1
+          fi
+
+          if [ -z "$RELEASE_ID" ]; then
+            PAYLOAD=$(jq -n \
+              --arg token "$GITEE_TOKEN" \
+              --arg tag "$TAG_NAME" \
+              --arg name "$NAME" \
+              --arg body "$BODY" \
+              '{access_token: $token, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
+
+            CREATE_CODE=$(curl -sS --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 30 \
+              -o "$TMP_BODY" -w "%{http_code}" \
+              -X POST "${API}/releases" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
+            if [[ ! "$CREATE_CODE" =~ ^2 ]]; then
+              echo "创建 Gitee Release 失败 (HTTP ${CREATE_CODE}): $(head -c 300 "$TMP_BODY")" >&2
               exit 1
             fi
-
-            # 1. 如尚未创建（或刚强制删除），在 Gitee 创建对应 Release
+            RELEASE_ID=$(jq -r '.id // empty' "$TMP_BODY")
             if [ -z "$RELEASE_ID" ]; then
-              PAYLOAD=$(jq -n \
-                --arg token "$GITEE_TOKEN" \
-                --arg tag "$TAG" \
-                --arg name "$NAME" \
-                --arg body "$BODY" \
-                '{access_token: $token, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
-
-              CREATE_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
-                -X POST "${API}/releases" \
-                -H "Content-Type: application/json" \
-                -d "$PAYLOAD")
-              if [[ ! "$CREATE_CODE" =~ ^2 ]]; then
-                echo "创建 Gitee Release 失败 (HTTP ${CREATE_CODE}): $(cat "$TMP_BODY")" >&2
-                exit 1
-              fi
-              RELEASE_ID=$(jq -r '.id // empty' "$TMP_BODY")
-              if [ -z "$RELEASE_ID" ]; then
-                echo "创建 Gitee Release 缺少 id: $(cat "$TMP_BODY")" >&2
-                exit 1
-              fi
-              echo "已创建 Gitee Release: $TAG (id=${RELEASE_ID})"
-              EXISTING_ASSETS=""
+              echo "创建 Gitee Release 缺少 id: $(head -c 300 "$TMP_BODY")" >&2
+              exit 1
             fi
+            echo "已创建 Gitee Release: ${TAG_NAME} (id=${RELEASE_ID})"
+          fi
 
-            # 2. 下载该版本的 GitHub Release 附件并上传缺失文件到 Gitee
-            [ -n "$GH_ASSETS" ] || continue
-            rm -rf /tmp/gh_assets && mkdir -p /tmp/gh_assets
-            gh release download "$TAG" --repo "${{ github.repository }}" -D /tmp/gh_assets
+          [ -n "$GH_ASSETS" ] || exit 0
+          rm -rf /tmp/gh_assets && mkdir -p /tmp/gh_assets
+          gh release download "$TAG_NAME" --repo "${{ github.repository }}" -D /tmp/gh_assets
 
-            for FILE in /tmp/gh_assets/*; do
-              [ -f "$FILE" ] || continue
-              BASE=$(basename "$FILE")
-              if [ -n "$EXISTING_ASSETS" ] && grep -Fxq "$BASE" <<< "$EXISTING_ASSETS"; then
-                echo "附件已存在，跳过: $BASE"
-                continue
-              fi
-              echo "上传附件: $BASE"
-              UP_CODE=$(curl -sS --retry 3 --retry-delay 5 -o "$TMP_BODY" -w "%{http_code}" \
+          upload_attachment() {
+            local file="$1"
+            local base
+            base=$(basename "$file")
+            local tmp_body
+            tmp_body=$(mktemp)
+            local max_attempts=5
+
+            for attempt in $(seq 1 "$max_attempts"); do
+              echo "[${TAG_NAME}/${base}] 上传中 (第 ${attempt}/${max_attempts} 次)..."
+              set +e
+              local up_code
+              up_code=$(curl -sS --http1.1 -H "Expect:" \
+                --connect-timeout 30 --keepalive-time 30 \
+                --speed-limit 1024 --speed-time 180 \
+                -o "$tmp_body" -w "%{http_code}" \
                 -X POST "${API}/releases/${RELEASE_ID}/attach_files" \
                 -F "access_token=${GITEE_TOKEN}" \
-                -F "file=@${FILE}")
-              if [[ ! "$UP_CODE" =~ ^2 ]]; then
-                echo "上传附件失败 (${BASE}, HTTP ${UP_CODE}): $(cat "$TMP_BODY")" >&2
-                exit 1
+                -F "file=@${file}")
+              local curl_rc=$?
+              set -e
+
+              if [ "$curl_rc" -eq 0 ] && [[ "$up_code" =~ ^2 ]]; then
+                local attach_name
+                attach_name=$(jq -r '.name // .id // empty' "$tmp_body" 2>/dev/null || true)
+                if [ -n "$attach_name" ]; then
+                  echo "[${TAG_NAME}/${base}] 上传成功: ${attach_name}"
+                  rm -f "$tmp_body"
+                  return 0
+                fi
+                echo "[${TAG_NAME}/${base}] 返回 HTTP ${up_code} 但缺少附件信息: $(head -c 300 "$tmp_body" 2>/dev/null || true)" >&2
+              else
+                echo "[${TAG_NAME}/${base}] 第 ${attempt}/${max_attempts} 次失败 (curl_rc=${curl_rc}, http=${up_code:-none}): $(head -c 300 "$tmp_body" 2>/dev/null || true)" >&2
+                # 若响应超时但 Gitee 实际已接收成功，直接确认跳过避免重复上传
+                set +e
+                local chk_code
+                chk_code=$(curl -sS --connect-timeout 20 --max-time 30 \
+                  -o "$tmp_body" -w "%{http_code}" \
+                  -G "${API}/releases/tags/${TAG_NAME}" \
+                  --data-urlencode "access_token=${GITEE_TOKEN}")
+                local chk_rc=$?
+                set -e
+                if [ "$chk_rc" -eq 0 ] && [ "$chk_code" = "200" ]; then
+                  local cur_assets
+                  cur_assets=$(jq -r '.assets[]?.name // empty' "$tmp_body" 2>/dev/null || true)
+                  if [ -n "$cur_assets" ] && grep -Fxq "$base" <<< "$cur_assets"; then
+                    echo "[${TAG_NAME}/${base}] 校验已存在于 Gitee Release，无需重传!"
+                    rm -f "$tmp_body"
+                    return 0
+                  fi
+                fi
               fi
-              ATTACH_NAME=$(jq -r '.name // .id // empty' "$TMP_BODY")
-              if [ -z "$ATTACH_NAME" ]; then
-                echo "上传响应缺少附件信息 (${BASE}): $(cat "$TMP_BODY")" >&2
-                exit 1
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                local backoff=$((attempt * 15))
+                echo "[${TAG_NAME}/${base}] ${backoff} 秒后重试..."
+                sleep "$backoff"
               fi
-              echo "已上传: $ATTACH_NAME"
             done
+
+            rm -f "$tmp_body"
+            return 1
+          }
+
+          PIDS=()
+          NAMES=()
+          for FILE in /tmp/gh_assets/*; do
+            [ -f "$FILE" ] || continue
+            BASE=$(basename "$FILE")
+            if [ -n "$EXISTING_ASSETS" ] && grep -Fxq "$BASE" <<< "$EXISTING_ASSETS"; then
+              echo "[${TAG_NAME}/${BASE}] 附件已存在，跳过"
+              continue
+            fi
+            upload_attachment "$FILE" &
+            PIDS+=($!)
+            NAMES+=("$BASE")
           done
+
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            if ! wait "${PIDS[$i]}"; then
+              echo "[${TAG_NAME}] 附件 ${NAMES[$i]} 重试后仍失败" >&2
+              FAILED=1
+            fi
+          done
+          [ "$FAILED" -eq 0 ] || exit 1
+
