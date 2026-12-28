@@ -14,6 +14,7 @@ pub struct FlatTreeRow {
     pub badge: Option<String>,
     pub expandable: bool,
     pub expanded: bool,
+    pub has_loaded_children: bool,
     pub is_loading: bool,
     pub kind: TreeNodeKind,
     pub file_path: Option<PathBuf>,
@@ -76,68 +77,117 @@ pub fn upsert_root_path(roots: &mut Vec<TreeNode>, path: PathBuf) -> Option<Stri
     None
 }
 
-/// Recursively locates the directory node matching `dir` and replaces its lazy-loaded `children`.
+/// Recursively locates the directory node matching `dir` and replaces its lazy-loaded `children`
+/// without cloning `children` or traversing unrelated file subtrees.
 pub fn set_directory_children(nodes: &mut [TreeNode], dir: &Path, children: Vec<TreeNode>) -> bool {
-    for node in nodes.iter_mut() {
-        if let TreeNodeKind::Directory { path } = &node.kind {
-            if path == dir {
-                node.children = Some(children);
-                return true;
+    fn set_inner(nodes: &mut [TreeNode], dir: &Path, slot: &mut Option<Vec<TreeNode>>) -> bool {
+        for node in nodes.iter_mut() {
+            if let TreeNodeKind::Directory { path } = &node.kind {
+                if path == dir {
+                    node.children = slot.take();
+                    return true;
+                }
+                if dir.starts_with(path) {
+                    if let Some(sub) = node.children.as_mut() {
+                        if set_inner(sub, dir, slot) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
-        if let Some(sub) = node.children.as_mut() {
-            if set_directory_children(sub, dir, children.clone()) {
-                return true;
-            }
-        }
+        false
     }
-    false
+    let mut slot = Some(children);
+    set_inner(nodes, dir, &mut slot)
 }
 
-/// Recursively locates the file node matching `file_path` and replaces its inspected internal nodes.
+/// Recursively locates the file node(s) matching `file_path` and replaces inspected internal nodes
+/// without cloning `children` across non-matching branches or descending into unrelated directories.
 pub fn set_file_children(
     nodes: &mut [TreeNode],
     file_path: &Path,
     children: Vec<TreeNode>,
 ) -> bool {
-    let mut updated = false;
-    for node in nodes.iter_mut() {
-        if let TreeNodeKind::File { path, .. } = &node.kind {
-            if path == file_path {
-                node.children = Some(children.clone());
-                updated = true;
-            }
-        }
-        if let Some(sub) = node.children.as_mut() {
-            if set_file_children(sub, file_path, children.clone()) {
-                updated = true;
+    fn collect_matching_slots<'a>(
+        nodes: &'a mut [TreeNode],
+        file_path: &Path,
+        out: &mut Vec<&'a mut Option<Vec<TreeNode>>>,
+    ) {
+        for node in nodes.iter_mut() {
+            match &node.kind {
+                TreeNodeKind::File { path, .. } if path == file_path => {
+                    out.push(&mut node.children);
+                }
+                TreeNodeKind::Directory { path } if file_path.starts_with(path) => {
+                    if let Some(sub) = node.children.as_mut() {
+                        collect_matching_slots(sub, file_path, out);
+                    }
+                }
+                _ => {}
             }
         }
     }
-    updated
+
+    let mut targets = Vec::new();
+    collect_matching_slots(nodes, file_path, &mut targets);
+    let Some((last, rest)) = targets.split_last_mut() else {
+        return false;
+    };
+    for slot in rest.iter_mut() {
+        **slot = Some(children.clone());
+    }
+    **last = Some(children);
+    true
 }
 
-/// Recursively locates all group nodes matching `node_id` and populates their lazy-loaded `children`.
+/// Recursively locates all group nodes matching `node_id` and populates their lazy-loaded `children`
+/// without cloning `children` across non-matching branches.
 pub fn set_group_children(nodes: &mut [TreeNode], node_id: &str, children: Vec<TreeNode>) -> bool {
-    let mut updated = false;
-    for node in nodes.iter_mut() {
-        if node.id == node_id {
-            let count = children.len();
-            node.expandable = count > 0;
-            node.badge = Some(format!("({count})"));
-            if let TreeNodeKind::Group { child_count, .. } = &mut node.kind {
-                *child_count = Some(count);
+    fn collect_group_targets<'a>(
+        nodes: &'a mut [TreeNode],
+        node_id: &str,
+        out: &mut Vec<&'a mut TreeNode>,
+    ) {
+        for node in nodes.iter_mut() {
+            if node.id == node_id {
+                out.push(node);
+                continue;
             }
-            node.children = Some(children.clone());
-            updated = true;
-        }
-        if let Some(sub) = node.children.as_mut() {
-            if set_group_children(sub, node_id, children.clone()) {
-                updated = true;
+            if matches!(
+                node.kind,
+                TreeNodeKind::Directory { .. }
+                    | TreeNodeKind::File { .. }
+                    | TreeNodeKind::Group { .. }
+            ) {
+                if let Some(sub) = node.children.as_mut() {
+                    collect_group_targets(sub, node_id, out);
+                }
             }
         }
     }
-    updated
+
+    let mut targets = Vec::new();
+    collect_group_targets(nodes, node_id, &mut targets);
+    let Some((last, rest)) = targets.split_last_mut() else {
+        return false;
+    };
+    let count = children.len();
+    for node in rest.iter_mut() {
+        node.expandable = count > 0;
+        node.badge = Some(format!("({count})"));
+        if let TreeNodeKind::Group { child_count, .. } = &mut node.kind {
+            *child_count = Some(count);
+        }
+        node.children = Some(children.clone());
+    }
+    last.expandable = count > 0;
+    last.badge = Some(format!("({count})"));
+    if let TreeNodeKind::Group { child_count, .. } = &mut last.kind {
+        *child_count = Some(count);
+    }
+    last.children = Some(children);
+    true
 }
 
 /// Checks whether `target_file` is still present anywhere in the workspace navigation tree.
@@ -215,6 +265,7 @@ fn flatten_recursive(
         badge: node.badge.clone(),
         expandable: node.expandable,
         expanded,
+        has_loaded_children: node.children.is_some(),
         is_loading: loading_ids.contains(&node.id),
         kind: node.kind.clone(),
         file_path,
@@ -253,5 +304,94 @@ pub fn openable_address_for_node(kind: &TreeNodeKind) -> Option<DatasetAddress> 
             Some(DatasetAddress::new(path, detected.format, "/"))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qpeek_core::{CompressionKind, DetectedFileKind};
+
+    #[test]
+    fn large_10k_h5_directory_tree_mutations_and_flattening_stay_fast() {
+        let dir = PathBuf::from("/workspace/h5_future");
+        let children: Vec<TreeNode> = (0..10_000)
+            .map(|i| {
+                let p = dir.join(format!("C_{i:04}.h5"));
+                TreeNode {
+                    id: format!("file:{}", p.display()),
+                    name: format!("C_{i:04}.h5"),
+                    kind: TreeNodeKind::File {
+                        path: p,
+                        detected: DetectedFileKind {
+                            format: FileFormat::Hdf5,
+                            compression: CompressionKind::None,
+                        },
+                        size_bytes: 65_536,
+                    },
+                    expandable: true,
+                    badge: Some("H5".to_string()),
+                    children: None,
+                }
+            })
+            .collect();
+
+        let target_last = dir.join("C_9999.h5");
+        let mut roots = vec![
+            TreeNode {
+                id: format!("dir:{}", dir.display()),
+                name: "h5_future".to_string(),
+                kind: TreeNodeKind::Directory { path: dir.clone() },
+                expandable: true,
+                badge: Some("DIR".to_string()),
+                children: None,
+            },
+            // Duplicate standalone file root for the same file ensures multi-slot update works without losing either
+            TreeNode {
+                id: format!("file:{}", target_last.display()),
+                name: "C_9999.h5".to_string(),
+                kind: TreeNodeKind::File {
+                    path: target_last.clone(),
+                    detected: DetectedFileKind {
+                        format: FileFormat::Hdf5,
+                        compression: CompressionKind::None,
+                    },
+                    size_bytes: 65_536,
+                },
+                expandable: true,
+                badge: Some("H5".to_string()),
+                children: None,
+            },
+        ];
+
+        assert!(set_directory_children(&mut roots, &dir, children));
+        assert!(contains_file_path(&roots, &target_last));
+
+        let ds_children = vec![TreeNode {
+            id: format!("h5:{}:/data", target_last.display()),
+            name: "data".to_string(),
+            kind: TreeNodeKind::Dataset {
+                address: DatasetAddress::new(&target_last, FileFormat::Hdf5, "/data"),
+                shape: vec![1_000_000, 8],
+                dtype_summary: "Compound(8)".to_string(),
+            },
+            expandable: false,
+            badge: Some("Tick[1000000×8]".to_string()),
+            children: None,
+        }];
+        assert!(set_file_children(&mut roots, &target_last, ds_children));
+
+        let mut expanded = HashSet::new();
+        expanded.insert(format!("dir:{}", dir.display()));
+        expanded.insert(format!("file:{}", target_last.display()));
+        let flat = flatten_tree(&roots, &expanded, &HashSet::new());
+        // 1 dir + 10,000 files + 1 expanded dataset under C_9999 inside dir + 1 standalone file + 1 expanded dataset
+        assert_eq!(flat.len(), 10_004);
+        let expanded_rows: Vec<&FlatTreeRow> = flat
+            .iter()
+            .filter(|r| r.name == "C_9999.h5")
+            .collect();
+        assert_eq!(expanded_rows.len(), 2);
+        assert!(expanded_rows.iter().all(|r| r.has_loaded_children && r.expanded));
     }
 }

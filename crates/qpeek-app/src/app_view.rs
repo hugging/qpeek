@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -125,12 +126,15 @@ pub struct QpeekWorkspaceView {
     config: AppConfig,
     config_path: PathBuf,
 
-    // Left hybrid tree state
+    // Left hybrid tree state (virtualized via `uniform_list` + cached `flat_tree_rows` for 10,000+ file workspaces)
     tree_roots: Vec<TreeNode>,
     expanded_ids: HashSet<String>,
     loading_ids: HashSet<String>,
     selected_node_id: Option<String>,
-    sidebar_scroll_handle: ScrollHandle,
+    flat_tree_rows: Arc<Vec<FlatTreeRow>>,
+    flat_tree_dirty: bool,
+    sidebar_scroll_handle: UniformListScrollHandle,
+    quick_switcher_cache: RefCell<Option<Arc<Vec<QuickSearchItem>>>>,
 
     // Multi-tab workspace state: every opened file/table stays open in the tab bar until closed.
     tab_order: Vec<TabKey>,
@@ -210,10 +214,13 @@ impl QpeekWorkspaceView {
             }
             let alive = pump_window.update(cx, |_, window, cx| {
                 view.update(cx, |this, cx| {
+                    let mut needs_workspace_notify = false;
                     for resp in batch {
-                        this.handle_worker_response(resp, window, cx);
+                        needs_workspace_notify |= this.handle_worker_response(resp, window, cx);
                     }
-                    cx.notify();
+                    if needs_workspace_notify {
+                        cx.notify();
+                    }
                 })
             });
             if alive.is_err() || matches!(alive, Ok(Err(_))) {
@@ -309,7 +316,10 @@ impl QpeekWorkspaceView {
             expanded_ids: HashSet::new(),
             loading_ids: HashSet::new(),
             selected_node_id: None,
-            sidebar_scroll_handle: ScrollHandle::new(),
+            flat_tree_rows: Arc::new(Vec::new()),
+            flat_tree_dirty: true,
+            sidebar_scroll_handle: UniformListScrollHandle::new(),
+            quick_switcher_cache: RefCell::new(None),
             tab_order: Vec::new(),
             tab_scroll_handle: ScrollHandle::new(),
             last_tab_count: 0,
@@ -355,6 +365,35 @@ impl QpeekWorkspaceView {
         this
     }
 
+    fn mark_tree_dirty(&mut self) {
+        self.flat_tree_dirty = true;
+        *self.quick_switcher_cache.borrow_mut() = None;
+    }
+
+    fn invalidate_quick_switcher_cache(&self) {
+        *self.quick_switcher_cache.borrow_mut() = None;
+    }
+
+    fn ensure_flat_tree_rows(&mut self) -> Arc<Vec<FlatTreeRow>> {
+        if self.flat_tree_dirty {
+            self.flat_tree_rows = Arc::new(flatten_tree(
+                &self.tree_roots,
+                &self.expanded_ids,
+                &self.loading_ids,
+            ));
+            self.flat_tree_dirty = false;
+        }
+        Arc::clone(&self.flat_tree_rows)
+    }
+
+    fn scroll_sidebar_to_node_id(&mut self, node_id: &str) {
+        let rows = self.ensure_flat_tree_rows();
+        if let Some(ix) = rows.iter().position(|r| r.id == node_id) {
+            self.sidebar_scroll_handle
+                .scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
     fn find_tree_node_id_for_tab(nodes: &[TreeNode], key: &TabKey) -> Option<String> {
         let mut file_fallback: Option<String> = None;
         for node in nodes {
@@ -366,20 +405,37 @@ impl QpeekWorkspaceView {
                 {
                     return Some(node.id.clone());
                 }
-                TreeNodeKind::File { path, .. }
-                    if path == &key.file_path
-                        && (key.internal_path.is_empty() || key.internal_path == "/") =>
-                {
+                TreeNodeKind::File { path, .. } if path == &key.file_path => {
+                    if key.internal_path.is_empty() || key.internal_path == "/" {
+                        return Some(node.id.clone());
+                    }
                     if file_fallback.is_none() {
                         file_fallback = Some(node.id.clone());
                     }
+                    if let Some(children) = node.children.as_deref() {
+                        if let Some(found) = Self::find_tree_node_id_for_tab(children, key) {
+                            return Some(found);
+                        }
+                    }
+                    continue;
+                }
+                TreeNodeKind::Directory { path } if key.file_path.starts_with(path) => {
+                    if let Some(children) = node.children.as_deref() {
+                        if let Some(found) = Self::find_tree_node_id_for_tab(children, key) {
+                            return Some(found);
+                        }
+                    }
+                    continue;
+                }
+                TreeNodeKind::Group { address, .. } if address.file_path == key.file_path => {
+                    if let Some(children) = node.children.as_deref() {
+                        if let Some(found) = Self::find_tree_node_id_for_tab(children, key) {
+                            return Some(found);
+                        }
+                    }
+                    continue;
                 }
                 _ => {}
-            }
-            if let Some(children) = node.children.as_deref() {
-                if let Some(found) = Self::find_tree_node_id_for_tab(children, key) {
-                    return Some(found);
-                }
             }
         }
         file_fallback
@@ -392,6 +448,7 @@ impl QpeekWorkspaceView {
             if let Some(panel) = self.panels_by_key.get(&key) {
                 self.active_tab = panel.read(cx).active_view();
                 if let Some(node_id) = Self::find_tree_node_id_for_tab(&self.tree_roots, &key) {
+                    self.scroll_sidebar_to_node_id(&node_id);
                     self.selected_node_id = Some(node_id);
                 }
                 self.active_key = Some(key);
@@ -474,6 +531,7 @@ impl QpeekWorkspaceView {
 
             self.expanded_ids.insert(node_id.clone());
             self.loading_ids.insert(node_id.clone());
+            self.mark_tree_dirty();
 
             let req_id = self.worker.allocate_request_id();
             if is_dir_node {
@@ -552,13 +610,13 @@ impl QpeekWorkspaceView {
         }
         if self.expanded_ids.contains(&row.id) {
             self.expanded_ids.remove(&row.id);
+            self.mark_tree_dirty();
             cx.notify();
             return;
         }
 
         self.expanded_ids.insert(row.id.clone());
-        let needs_load = find_node(&self.tree_roots, &row.id)
-            .is_some_and(|node| node.children.is_none());
+        let needs_load = !row.has_loaded_children;
 
         if needs_load {
             self.loading_ids.insert(row.id.clone());
@@ -588,6 +646,7 @@ impl QpeekWorkspaceView {
                 }
             }
         }
+        self.mark_tree_dirty();
         cx.notify();
     }
 
@@ -709,6 +768,7 @@ impl QpeekWorkspaceView {
         self.panels_by_key.insert(key.clone(), panel.clone());
         self.active_key = Some(key);
         self.active_tab = WorkspaceViewTab::Table;
+        self.invalidate_quick_switcher_cache();
         self.tab_scroll_handle.scroll_to_item(new_ix);
         self.dispatch_fast_open_for_panel(&panel, address, tree_request_id, cx);
         cx.notify();
@@ -762,7 +822,7 @@ impl QpeekWorkspaceView {
         resp: WorkerResponse,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match resp {
             WorkerResponse::DirectoryScanned { dir, result, .. } => {
                 let dir_id = format!("dir:{}", dir.display());
@@ -780,6 +840,8 @@ impl QpeekWorkspaceView {
                         self.status_message = format!("Scan error: {err}");
                     }
                 }
+                self.mark_tree_dirty();
+                true
             }
 
             WorkerResponse::FileInspected { path, result, .. } => {
@@ -804,6 +866,8 @@ impl QpeekWorkspaceView {
                         self.status_message = format!("Inspect error: {err}");
                     }
                 }
+                self.mark_tree_dirty();
+                true
             }
 
             WorkerResponse::GroupInspected {
@@ -826,11 +890,14 @@ impl QpeekWorkspaceView {
                         self.status_message = format!("Group expand error: {err}");
                     }
                 }
+                self.mark_tree_dirty();
+                true
             }
 
             WorkerResponse::DatabaseLocked { path, message, .. } => {
                 let file_id = format!("file:{}", path.display());
                 self.loading_ids.remove(&file_id);
+                self.mark_tree_dirty();
                 for (key, panel) in &self.panels_by_key {
                     if key.file_path == path && panel.read(cx).meta().is_none() {
                         panel.update(cx, |p, cx| {
@@ -844,6 +911,7 @@ impl QpeekWorkspaceView {
                     }
                 }
                 self.open_unlock_modal(path, Some(message), window, cx);
+                true
             }
 
             WorkerResponse::DatabaseUnlocked { path, result, .. } => {
@@ -868,6 +936,7 @@ impl QpeekWorkspaceView {
                         let count = children.len();
                         set_file_children(&mut self.tree_roots, &path, children);
                         self.expanded_ids.insert(file_id);
+                        self.mark_tree_dirty();
 
                         let matching_panels: Vec<Entity<DatasetTabPanel>> = self
                             .panels_by_key
@@ -895,6 +964,7 @@ impl QpeekWorkspaceView {
                         );
                     }
                     Err(err) => {
+                        self.mark_tree_dirty();
                         self.unlock_target_path = Some(path);
                         self.active_overlay = ActiveOverlay::UnlockDatabase;
                         self.unlock_error = Some(err.clone());
@@ -903,6 +973,7 @@ impl QpeekWorkspaceView {
                             .update(cx, |inp, cx| inp.focus(window, cx));
                     }
                 }
+                true
             }
 
             WorkerResponse::DatasetMetaLoaded {
@@ -914,7 +985,7 @@ impl QpeekWorkspaceView {
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
                     // Ignore stale out-of-order metadata responses (including rapid 3D slice steps)
                     if !panel.read(cx).accepts_meta_req_id(request_id) {
-                        return;
+                        return false;
                     }
                     match result {
                         Ok(meta) => {
@@ -939,7 +1010,9 @@ impl QpeekWorkspaceView {
                             panel.update(cx, |p, cx| p.apply_error(err, cx));
                         }
                     }
+                    return true;
                 }
+                false
             }
 
             WorkerResponse::DatasetRowCountUpdated {
@@ -957,7 +1030,7 @@ impl QpeekWorkspaceView {
                 }
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
                     if panel.read(cx).address().csv_override != address.csv_override {
-                        return;
+                        return false;
                     }
                     panel.update(cx, |p, cx| {
                         p.update_total_rows(total_rows, file_stamp, storage_summary, cx);
@@ -967,7 +1040,9 @@ impl QpeekWorkspaceView {
                         address.display_title(),
                         total_rows
                     );
+                    return true;
                 }
+                false
             }
 
             WorkerResponse::TableSliceLoaded {
@@ -983,14 +1058,17 @@ impl QpeekWorkspaceView {
                             self.tracked_stamps
                                 .insert(address.file_path.clone(), slice.file_stamp);
                             panel.update(cx, |p, cx| p.ingest_slice(slice, cx));
+                            return false;
                         }
                         Err(err) => {
                             // Bug 7 fix: clear `in_flight` on slice error so cells never deadlock on "···"
                             panel.update(cx, |p, cx| p.clear_slice_in_flight(row_offset, cx));
                             self.status_message = format!("Slice read error: {err}");
+                            return true;
                         }
                     }
                 }
+                false
             }
 
             WorkerResponse::TableSliceSkipped {
@@ -1002,19 +1080,23 @@ impl QpeekWorkspaceView {
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
                     panel.update(cx, |p, cx| p.clear_slice_in_flight(row_offset, cx));
                 }
+                false
             }
 
             WorkerResponse::TableRangeTsvCopied {
                 rows, cols, result, ..
-            } => match result {
-                Ok(tsv) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(tsv));
-                    self.status_message = format!("Copied {rows} × {cols} cells as TSV");
+            } => {
+                match result {
+                    Ok(tsv) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                        self.status_message = format!("Copied {rows} × {cols} cells as TSV");
+                    }
+                    Err(err) => {
+                        self.status_message = format!("TSV copy error: {err}");
+                    }
                 }
-                Err(err) => {
-                    self.status_message = format!("TSV copy error: {err}");
-                }
-            },
+                true
+            }
 
             WorkerResponse::FileStampsChecked { changed_files, .. } => {
                 if !changed_files.is_empty() {
@@ -1030,7 +1112,9 @@ impl QpeekWorkspaceView {
                         "{} external file(s) updated — press F5 / Ctrl+R for lock-free reload",
                         self.modified_files.len()
                     );
+                    return true;
                 }
+                false
             }
 
             WorkerResponse::CacheInvalidated { .. } => {
@@ -1051,6 +1135,7 @@ impl QpeekWorkspaceView {
                     });
                 }
                 self.status_message = "Hot reload completed · 0 handles held".to_string();
+                true
             }
 
             WorkerResponse::ChartSeriesLoaded {
@@ -1058,6 +1143,7 @@ impl QpeekWorkspaceView {
             } => {
                 let key = TabKey::from(&address);
                 if let Some(panel) = self.panels_by_key.get(&key).cloned() {
+                    let mut updated_status = false;
                     if let Ok(ref chart_res) = result {
                         let summary = match chart_res {
                             qpeek_core::ChartDataResult::Lines {
@@ -1084,9 +1170,12 @@ impl QpeekWorkspaceView {
                             ),
                         };
                         self.status_message = summary;
+                        updated_status = true;
                     }
                     panel.update(cx, |p, cx| p.ingest_chart_result(result, cx));
+                    return updated_status;
                 }
+                false
             }
 
             WorkerResponse::RowTimeFound {
@@ -1113,6 +1202,7 @@ impl QpeekWorkspaceView {
                         self.status_message = format!("Jump search error: {err}");
                     }
                 }
+                true
             }
         }
     }
@@ -1197,6 +1287,7 @@ impl QpeekWorkspaceView {
         if let Some(pos) = removed_pos {
             self.tab_order.remove(pos);
         }
+        self.invalidate_quick_switcher_cache();
         // M1: Release background engine caches (Pickle/DSB/CSV) once no open tab references this file.
         self.evict_file_cache_if_unused(&key.file_path);
         // Move focus back to the workspace before tearing down the panel so any focused
@@ -1214,6 +1305,7 @@ impl QpeekWorkspaceView {
                 self.active_tab = next_panel.read(cx).active_view();
             }
             if let Some(node_id) = Self::find_tree_node_id_for_tab(&self.tree_roots, &next_key) {
+                self.scroll_sidebar_to_node_id(&node_id);
                 self.selected_node_id = Some(node_id);
             }
             self.active_key = Some(next_key);
@@ -1241,6 +1333,7 @@ impl QpeekWorkspaceView {
             self.evict_file_cache_if_unused(&key.file_path);
         }
         if closed_count > 0 {
+            self.invalidate_quick_switcher_cache();
             self.focus_handle.focus(window, cx);
             self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
             self.status_message =
@@ -1262,6 +1355,7 @@ impl QpeekWorkspaceView {
         }
         self.active_key = None;
         self.active_tab = WorkspaceViewTab::Table;
+        self.invalidate_quick_switcher_cache();
         self.focus_handle.focus(window, cx);
         self.tab_scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.status_message =
@@ -1282,6 +1376,7 @@ impl QpeekWorkspaceView {
         let removed = self.tree_roots.remove(pos);
         self.expanded_ids.remove(&removed.id);
         self.loading_ids.remove(&removed.id);
+        self.mark_tree_dirty();
         if self.selected_node_id.as_deref() == Some(removed.id.as_str()) {
             self.selected_node_id = None;
         }
@@ -1347,6 +1442,9 @@ impl QpeekWorkspaceView {
         self.expanded_ids.clear();
         self.loading_ids.clear();
         self.selected_node_id = None;
+        self.mark_tree_dirty();
+        self.sidebar_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
         self.tab_order.clear();
         self.panels_by_key.clear();
         self.active_key = None;
@@ -1562,18 +1660,28 @@ impl QpeekWorkspaceView {
         if self.active_overlay != ActiveOverlay::None || had_menu {
             self.active_overlay = ActiveOverlay::None;
             self.overlay_selected_idx = 0;
+            self.invalidate_quick_switcher_cache();
             self.focus_handle.focus(window, cx);
             cx.notify();
         }
     }
 
     fn quick_switcher_matches(&self, cx: &App) -> Vec<QuickSearchItem> {
-        let open_addrs: Vec<DatasetAddress> = self
-            .panels_by_key
-            .values()
-            .map(|p| p.read(cx).address().clone())
-            .collect();
-        let all = collect_searchable_items(&self.tree_roots, &open_addrs);
+        let all = {
+            let mut guard = self.quick_switcher_cache.borrow_mut();
+            if let Some(cached) = guard.as_ref() {
+                Arc::clone(cached)
+            } else {
+                let open_addrs: Vec<DatasetAddress> = self
+                    .panels_by_key
+                    .values()
+                    .map(|p| p.read(cx).address().clone())
+                    .collect();
+                let built = Arc::new(collect_searchable_items(&self.tree_roots, &open_addrs));
+                *guard = Some(Arc::clone(&built));
+                built
+            }
+        };
         let query = self.overlay_input.read(cx).value();
         filter_quick_items(&all, &query, 18)
     }
@@ -1592,7 +1700,9 @@ impl QpeekWorkspaceView {
             let file_id = format!("file:{}", item.address.file_path.display());
             self.expanded_ids.insert(file_id.clone());
             self.selected_node_id = Some(file_id.clone());
-            self.loading_ids.insert(file_id);
+            self.loading_ids.insert(file_id.clone());
+            self.mark_tree_dirty();
+            self.scroll_sidebar_to_node_id(&file_id);
             let req_id = self.worker.allocate_request_id();
             let _ = self.worker.send(WorkerRequest::InspectFile {
                 request_id: req_id,
@@ -2014,10 +2124,14 @@ impl QpeekWorkspaceView {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tree_row(
+        &self,
+        ix: usize,
+        row: &FlatTreeRow,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let border_color = theme.border;
-        let sidebar_bg = theme.sidebar;
         let fg = theme.foreground;
         let fg_muted = theme.muted_foreground;
         let list_active = theme.list_active;
@@ -2025,9 +2139,154 @@ impl QpeekWorkspaceView {
         let accent = theme.primary;
         let mono_font = theme.mono_font_family.clone();
 
-        let flat_rows = flatten_tree(&self.tree_roots, &self.expanded_ids, &self.loading_ids);
+        let is_selected = self.selected_node_id.as_deref() == Some(&row.id);
+        let is_modified = row
+            .file_path
+            .as_ref()
+            .is_some_and(|p| self.modified_files.contains(p));
+        let indent = px((row.depth as f32) * 14.0 + 6.0);
 
+        let chevron = if !row.expandable {
+            "·"
+        } else if row.is_loading {
+            "…"
+        } else if row.expanded {
+            "▾"
+        } else {
+            "▸"
+        };
+
+        let kind_icon = match &row.kind {
+            TreeNodeKind::Directory { .. } => "📁",
+            TreeNodeKind::File { .. } => "📄",
+            TreeNodeKind::Group { .. } => "🗂",
+            TreeNodeKind::Dataset { .. } => "⊞",
+            TreeNodeKind::ScalarPreview { .. } => "◈",
+            TreeNodeKind::Broken { .. } => "⚠",
+        };
+
+        let badge_text = row.badge.clone().unwrap_or_default();
+        let is_root_row = row.depth == 0;
+        let root_id_for_close = row.id.clone();
+        let row_clone = row.clone();
+        let row_for_chevron = row.clone();
+        let name_text = row.name.clone();
+
+        // Strict uniform 25px item height so `uniform_list` measures O(1) and virtualizes 10,000+ rows smoothly.
+        div()
+            .w_full()
+            .h(px(25.0))
+            .px_1p5()
+            .pr_3()
+            .py(px(1.0))
+            .child(
+                div()
+                    .id(("tree-row", ix))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(indent)
+                    .pr_2()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        list_active
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(move |s| s.bg(list_hover))
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                        this.on_tree_row_click(&row_clone, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id(("tree-chevron", ix))
+                                    .w(px(14.0))
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .on_click(cx.listener(
+                                        move |this, _event: &ClickEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_tree_node_expand(&row_for_chevron, cx);
+                                        },
+                                    ))
+                                    .child(chevron),
+                            )
+                            .child(div().text_xs().child(kind_icon))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_selected { accent } else { fg })
+                                    .truncate()
+                                    .child(name_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(is_modified, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(0xf59e0b)),
+                                )
+                            })
+                            .when(!badge_text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .child(badge_text),
+                                )
+                            })
+                            .when(is_root_row, |el| {
+                                el.child(
+                                    div()
+                                        .id(("tree-close", ix))
+                                        .px_1()
+                                        .rounded(px(3.0))
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .hover(move |s| s.bg(border_color).text_color(fg))
+                                        .on_click(cx.listener(
+                                            move |this, _ev: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.remove_tree_root(
+                                                    &root_id_for_close,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child("×"),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let flat_rows = self.ensure_flat_tree_rows();
+        let row_count = flat_rows.len();
         let has_roots = !self.tree_roots.is_empty();
+
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let sidebar_bg = theme.sidebar;
+        let fg_muted = theme.muted_foreground;
 
         div()
             .flex()
@@ -2072,7 +2331,7 @@ impl QpeekWorkspaceView {
                             .into_any_element()
                     }),
             )
-            .child(if flat_rows.is_empty() {
+            .child(if row_count == 0 {
                 div()
                     .flex()
                     .flex_col()
@@ -2096,150 +2355,32 @@ impl QpeekWorkspaceView {
                 div()
                     .relative()
                     .flex_1()
+                    .size_full()
                     .overflow_hidden()
                     .child(
-                        div()
-                            .id("hybrid-tree-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.sidebar_scroll_handle)
-                            .p_1p5()
-                            .pr_3()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .children(flat_rows.into_iter().enumerate().map(|(ix, row)| {
-                        let is_selected = self.selected_node_id.as_deref() == Some(&row.id);
-                        let is_modified = row
-                            .file_path
-                            .as_ref()
-                            .is_some_and(|p| self.modified_files.contains(p));
-                        let indent = px((row.depth as f32) * 14.0 + 6.0);
-
-                        let chevron = if !row.expandable {
-                            "·"
-                        } else if row.is_loading {
-                            "…"
-                        } else if row.expanded {
-                            "▾"
-                        } else {
-                            "▸"
-                        };
-
-                        let kind_icon = match &row.kind {
-                            TreeNodeKind::Directory { .. } => "📁",
-                            TreeNodeKind::File { .. } => "📄",
-                            TreeNodeKind::Group { .. } => "🗂",
-                            TreeNodeKind::Dataset { .. } => "⊞",
-                            TreeNodeKind::ScalarPreview { .. } => "◈",
-                            TreeNodeKind::Broken { .. } => "⚠",
-                        };
-
-                        let badge_text = row.badge.clone().unwrap_or_default();
-                        let is_root_row = row.depth == 0;
-                        let root_id_for_close = row.id.clone();
-                        let row_clone = row.clone();
-                        let row_for_chevron = row.clone();
-
-                        div()
-                            .id(("tree-row", ix))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pl(indent)
-                            .pr_2()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                list_active
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| s.bg(list_hover))
-                            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                                this.on_tree_row_click(&row_clone, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .id(("tree-chevron", ix))
-                                            .w(px(14.0))
-                                            .text_xs()
-                                            .text_color(fg_muted)
-                                            .on_click(cx.listener(
-                                                move |this, _event: &ClickEvent, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_tree_node_expand(
-                                                        &row_for_chevron,
-                                                        cx,
-                                                    );
-                                                },
-                                            ))
-                                            .child(chevron),
-                                    )
-                                    .child(div().text_xs().child(kind_icon))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if is_selected { accent } else { fg })
-                                            .truncate()
-                                            .child(row.name),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .when(is_modified, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(rgb(0xf59e0b)),
-                                        )
-                                    })
-                                    .when(!badge_text.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .font_family(mono_font.clone())
-                                                .text_xs()
-                                                .text_color(fg_muted)
-                                                .child(badge_text),
-                                        )
-                                    })
-                                    .when(is_root_row, |el| {
-                                        el.child(
-                                            div()
-                                                .id(("tree-close", ix))
-                                                .px_1()
-                                                .rounded(px(3.0))
-                                                .text_xs()
-                                                .text_color(fg_muted)
-                                                .hover(move |s| s.bg(border_color).text_color(fg))
-                                                .on_click(cx.listener(
-                                                    move |this, _ev: &ClickEvent, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.remove_tree_root(
-                                                            &root_id_for_close,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child("×"),
-                                        )
-                                    }),
-                            )
-                    })),
+                        uniform_list(
+                            "hybrid-tree-uniform-list",
+                            row_count,
+                            cx.processor(
+                                move |this,
+                                      visible_range: std::ops::Range<usize>,
+                                      _window,
+                                      cx| {
+                                    let mut items = Vec::with_capacity(
+                                        visible_range.end.saturating_sub(visible_range.start),
+                                    );
+                                    for ix in visible_range {
+                                        if let Some(row) = flat_rows.get(ix) {
+                                            items.push(this.render_tree_row(ix, row, cx));
+                                        }
+                                    }
+                                    items
+                                },
+                            ),
+                        )
+                        .size_full()
+                        .with_sizing_behavior(ListSizingBehavior::Auto)
+                        .track_scroll(&self.sidebar_scroll_handle),
                     )
                     .child(
                         div()
@@ -2250,6 +2391,7 @@ impl QpeekWorkspaceView {
                             .w(Scrollbar::width())
                             .child(
                                 Scrollbar::vertical(&self.sidebar_scroll_handle)
+                                    .viewport_from_layout()
                                     .mode(ScrollbarMode::Always),
                             ),
                     )

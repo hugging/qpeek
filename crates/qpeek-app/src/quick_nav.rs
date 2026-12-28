@@ -15,6 +15,35 @@ pub struct QuickSearchItem {
     pub badge: String,
     pub address: DatasetAddress,
     pub is_open: bool,
+    title_lower: String,
+    combined_lower: String,
+}
+
+impl QuickSearchItem {
+    pub fn new(
+        title: String,
+        subtitle: String,
+        badge: String,
+        address: DatasetAddress,
+        is_open: bool,
+    ) -> Self {
+        let title_lower = title.to_ascii_lowercase();
+        let mut combined_lower = String::with_capacity(title_lower.len() + 1 + subtitle.len());
+        combined_lower.push_str(&title_lower);
+        combined_lower.push(' ');
+        for ch in subtitle.chars() {
+            combined_lower.push(ch.to_ascii_lowercase());
+        }
+        Self {
+            title,
+            subtitle,
+            badge,
+            address,
+            is_open,
+            title_lower,
+            combined_lower,
+        }
+    }
 }
 
 /// Collects all openable files/datasets from the left workspace tree and currently open tabs.
@@ -33,13 +62,13 @@ pub fn collect_searchable_items(
     for addr in open_addresses {
         let key = (addr.file_path.clone(), addr.internal_path.clone());
         if seen.insert(key) {
-            items.push(QuickSearchItem {
-                title: addr.display_title(),
-                subtitle: addr.file_path.display().to_string(),
-                badge: format!("OPEN · {}", addr.format.short_badge()),
-                address: addr.clone(),
-                is_open: true,
-            });
+            items.push(QuickSearchItem::new(
+                addr.display_title(),
+                addr.file_path.display().to_string(),
+                format!("OPEN · {}", addr.format.short_badge()),
+                addr.clone(),
+                true,
+            ));
         }
     }
 
@@ -57,26 +86,26 @@ pub fn collect_searchable_items(
                         .badge
                         .clone()
                         .unwrap_or_else(|| addr.format.short_badge().to_string());
-                    out.push(QuickSearchItem {
-                        title: addr.display_title(),
-                        subtitle: addr.file_path.display().to_string(),
+                    out.push(QuickSearchItem::new(
+                        addr.display_title(),
+                        addr.file_path.display().to_string(),
                         badge,
-                        address: addr,
-                        is_open: open_set.contains(&key),
-                    });
+                        addr,
+                        open_set.contains(&key),
+                    ));
                 }
             } else if let TreeNodeKind::File { path, detected, .. } = &node.kind {
                 // Include HDF5 files even before expansion so Ctrl+P finds them immediately
                 let addr = DatasetAddress::new(path, detected.format, "/");
                 let key = (addr.file_path.clone(), addr.internal_path.clone());
                 if seen.insert(key.clone()) {
-                    out.push(QuickSearchItem {
-                        title: node.name.clone(),
-                        subtitle: path.display().to_string(),
-                        badge: detected.format.short_badge().to_string(),
-                        address: addr,
-                        is_open: open_set.contains(&key),
-                    });
+                    out.push(QuickSearchItem::new(
+                        node.name.clone(),
+                        path.display().to_string(),
+                        detected.format.short_badge().to_string(),
+                        addr,
+                        open_set.contains(&key),
+                    ));
                 }
             }
             if let Some(children) = node.children.as_deref() {
@@ -89,18 +118,15 @@ pub fn collect_searchable_items(
     items
 }
 
-/// Case-insensitive multi-token subsequence & substring fuzzy score (higher is better).
-pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+#[inline]
+fn fuzzy_score_lower_tokens(h: &str, tokens: &[&str]) -> Option<i32> {
+    if tokens.is_empty() {
         return Some(0);
     }
-    let h = haystack.to_ascii_lowercase();
     let mut total_score = 0i32;
 
-    for token in q.split_whitespace() {
+    for &token in tokens {
         if let Some(pos) = h.find(token) {
-            // Contiguous substring match gets strong bonus, especially near start/word boundary
             let boundary_bonus = if pos == 0
                 || matches!(
                     h.as_bytes().get(pos.saturating_sub(1)),
@@ -114,8 +140,7 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
             continue;
         }
 
-        // Subsequence match fallback
-        let mut h_chars = h.char_indices().peekable();
+        let mut h_chars = h.char_indices();
         let mut prev_pos: Option<usize> = None;
         let mut token_score = 0i32;
 
@@ -129,7 +154,7 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
             }
             let pos = matched_pos?;
             if prev_pos.is_some_and(|p| p + 1 == pos) {
-                token_score += 12; // consecutive bonus
+                token_score += 12;
             } else {
                 token_score += 4;
             }
@@ -141,33 +166,57 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     Some(total_score)
 }
 
-/// Filters and ranks `QuickSearchItem`s for `Ctrl+P`.
+/// Filters and ranks `QuickSearchItem`s for `Ctrl+P` with zero per-item heap allocations.
 pub fn filter_quick_items(
     items: &[QuickSearchItem],
     query: &str,
     limit: usize,
 ) -> Vec<QuickSearchItem> {
+    if limit == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    let q = query.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.is_empty() {
+        // Empty query: fast-path open tabs first, then leading items without full 10k sort
+        let mut head: Vec<QuickSearchItem> = Vec::with_capacity(limit);
+        for item in items.iter().filter(|i| i.is_open) {
+            head.push(item.clone());
+            if head.len() >= limit {
+                return head;
+            }
+        }
+        for item in items.iter().filter(|i| !i.is_open) {
+            head.push(item.clone());
+            if head.len() >= limit {
+                break;
+            }
+        }
+        return head;
+    }
+
     let mut scored: Vec<(i32, &QuickSearchItem)> = items
         .iter()
         .filter_map(|item| {
-            let combined = format!("{} {}", item.title, item.subtitle);
-            let mut score = fuzzy_score(&combined, query)?;
+            let mut score = fuzzy_score_lower_tokens(&item.combined_lower, &tokens)?;
             if item.is_open {
                 score += 25;
             }
-            if let Some(title_score) = fuzzy_score(&item.title, query) {
+            if let Some(title_score) = fuzzy_score_lower_tokens(&item.title_lower, &tokens) {
                 score += title_score / 2;
             }
             Some((score, item))
         })
         .collect();
 
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, |a, b| {
+            b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title))
+        });
+        scored.truncate(limit);
+    }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, item)| item.clone())
-        .collect()
+    scored.into_iter().map(|(_, item)| item.clone()).collect()
 }
 
 /// Parsed intent for `Ctrl+G` ("Go to Row or Timestamp").
@@ -248,20 +297,20 @@ mod tests {
     #[core::prelude::v1::test]
     fn fuzzy_search_ranks_exact_and_subsequence_matches() {
         let items = vec![
-            QuickSearchItem {
-                title: "quotes.h5:/ticks/btcusdt".to_string(),
-                subtitle: "D:/data/quotes.h5".to_string(),
-                badge: "H5".to_string(),
-                address: DatasetAddress::new("D:/data/quotes.h5", FileFormat::Hdf5, "/ticks/btcusdt"),
-                is_open: false,
-            },
-            QuickSearchItem {
-                title: "bars_eth.parquet".to_string(),
-                subtitle: "D:/data/bars_eth.parquet".to_string(),
-                badge: "PQ".to_string(),
-                address: DatasetAddress::new("D:/data/bars_eth.parquet", FileFormat::Parquet, "/"),
-                is_open: false,
-            },
+            QuickSearchItem::new(
+                "quotes.h5:/ticks/btcusdt".to_string(),
+                "D:/data/quotes.h5".to_string(),
+                "H5".to_string(),
+                DatasetAddress::new("D:/data/quotes.h5", FileFormat::Hdf5, "/ticks/btcusdt"),
+                false,
+            ),
+            QuickSearchItem::new(
+                "bars_eth.parquet".to_string(),
+                "D:/data/bars_eth.parquet".to_string(),
+                "PQ".to_string(),
+                DatasetAddress::new("D:/data/bars_eth.parquet", FileFormat::Parquet, "/"),
+                false,
+            ),
         ];
 
         let res = filter_quick_items(&items, "btc tick", 10);

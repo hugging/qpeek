@@ -523,6 +523,7 @@ pub struct QuantTableDelegate {
     total_rows: usize,
     columns: Vec<DisplayColumnSpec>,
     heat_scales: Vec<ColumnHeatScale>,
+    heat_scales_ingested_since_update: usize,
     cache: PageCache,
     format_opts: FormatOptions,
     heatmap: TableHeatmapConfig,
@@ -551,6 +552,7 @@ impl QuantTableDelegate {
             total_rows: 0,
             columns: Vec::new(),
             heat_scales: Vec::new(),
+            heat_scales_ingested_since_update: 0,
             cache: PageCache::default(),
             format_opts,
             heatmap,
@@ -596,6 +598,7 @@ impl QuantTableDelegate {
         self.total_rows = 0;
         self.columns.clear();
         self.heat_scales.clear();
+        self.heat_scales_ingested_since_update = 0;
         self.cache.clear();
         self.auto_sized_from_content = false;
         self.preserving_reload = false;
@@ -644,6 +647,7 @@ impl QuantTableDelegate {
             self.cache.mark_in_flight(0);
         }
         self.heat_scales.clear();
+        self.heat_scales_ingested_since_update = 0;
         self.cache
             .set_max_pages(adaptive_max_cached_pages(meta.columns.len()));
         self.auto_sized_from_content = false;
@@ -794,6 +798,7 @@ impl QuantTableDelegate {
     pub fn set_heatmap_config(&mut self, heatmap: TableHeatmapConfig) {
         let was_off = self.heatmap.mode == TableHeatmapMode::Off;
         self.heatmap = heatmap;
+        self.heat_scales_ingested_since_update = 0;
         if heatmap.mode == TableHeatmapMode::Off {
             self.heat_scales.fill(ColumnHeatScale::Disabled);
         } else if was_off {
@@ -805,6 +810,7 @@ impl QuantTableDelegate {
         self.preserving_reload = true;
         self.cache.clear();
         self.heat_scales.fill(ColumnHeatScale::Disabled);
+        self.heat_scales_ingested_since_update = 0;
         self.auto_sized_from_content = false;
     }
 
@@ -850,7 +856,11 @@ impl QuantTableDelegate {
 
         self.cache.insert(slice, self.format_opts);
         if self.heatmap.mode != TableHeatmapMode::Off {
-            self.recompute_heat_scales();
+            self.heat_scales_ingested_since_update += 1;
+            if self.cache.pages.len() <= 2 || self.heat_scales_ingested_since_update >= 4 {
+                self.heat_scales_ingested_since_update = 0;
+                self.recompute_heat_scales();
+            }
         }
         should_fit
     }
@@ -1352,13 +1362,17 @@ impl TableDelegate for QuantTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(spec) = self.columns.get(col_ix).cloned() else {
+        if col_ix >= self.columns.len() {
             return div().into_any_element();
+        }
+        let (source_col_idx, is_frozen, align_right) = {
+            let s = &self.columns[col_ix];
+            (s.source_col_idx, s.is_frozen, s.align_right)
         };
 
         // Track active horizontal scroll window on wide tables (> 32 cols) without thrashing
         // on ultrawide monitors displaying > 24 columns simultaneously.
-        if !spec.is_frozen && self.columns.len() > WIDE_COL_PROJECTION_THRESHOLD {
+        if !is_frozen && self.columns.len() > WIDE_COL_PROJECTION_THRESHOLD {
             const MAX_HORIZ_WINDOW: usize = 64;
             let len = self.columns.len();
             if col_ix < self.active_horiz_cols.start {
@@ -1393,7 +1407,7 @@ impl TableDelegate for QuantTableDelegate {
             .items_center()
             .overflow_hidden();
 
-        if spec.align_right {
+        if align_right {
             cell_box = cell_box.justify_end();
         }
         if in_range {
@@ -1419,19 +1433,25 @@ impl TableDelegate for QuantTableDelegate {
 
         let page_idx = row_ix / PAGE_SIZE;
         let fmt_opts = self.format_opts;
-        let cached_fmt = if let Some(page) = self.cache.pages.get_mut(&page_idx) {
-            let local_row = row_ix.saturating_sub(page.slice.row_offset);
-            if local_row < page.slice.row_count && page.find_col_pos(spec.source_col_idx).is_none()
-            {
-                // Vertical page is already cached, but horizontal scroll uncovered an unprojected column!
-                self.request_horizontal_expansion(page_idx, col_ix);
-                None
+        let mut need_horiz_expand = false;
+        let cached_fmt = {
+            let spec_ref = &self.columns[col_ix];
+            if let Some(page) = self.cache.pages.get_mut(&page_idx) {
+                let local_row = row_ix.saturating_sub(page.slice.row_offset);
+                if local_row < page.slice.row_count && page.find_col_pos(source_col_idx).is_none() {
+                    // Vertical page is already cached, but horizontal scroll uncovered an unprojected column!
+                    need_horiz_expand = true;
+                    None
+                } else {
+                    page.get_or_format_cell(local_row, spec_ref, fmt_opts).cloned()
+                }
             } else {
-                page.get_or_format_cell(local_row, &spec, fmt_opts).cloned()
+                None
             }
-        } else {
-            None
         };
+        if need_horiz_expand {
+            self.request_horizontal_expansion(page_idx, col_ix);
+        }
 
         let Some(formatted) = cached_fmt else {
             return cell_box

@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use hdf5_metno::plist::file_access::{FileAccess, FileCloseDegree};
 use hdf5_metno::sync::sync;
@@ -39,10 +41,20 @@ const CHART_STREAM_CHUNK_ROWS: usize = 16_384;
 /// Aligned decoded row-window size (`4,096` rows = 8 scroll pages) cached in RAM to eliminate
 /// repeated Zstd/Blosc/Deflate chunk decompression when scrolling 512-row table viewports.
 const HOT_WINDOW_ROWS: usize = 4_096;
+const MAX_HOT_WINDOWS_PER_FILE: usize = 8;
 const MAX_HOT_WINDOW_BYTES: usize = 24 * 1024 * 1024;
 const MAX_CACHED_HDF5_FILES: usize = 16;
 const MAX_CACHED_HDF5_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EAGER_TS_SAMPLE_COLS: usize = 24;
+/// Skips redundant Win32 `fs::metadata` syscalls across back-to-back 512-row scroll slices
+/// on the same cached entry; bypassed on `inspect_*`, `read_chart_series`, and `F5` invalidation.
+const STAMP_FRESHNESS_MS: u64 = 250;
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 extern "C" {
     fn qpeek_register_hdf5_zstd_filter() -> c_int;
@@ -613,6 +625,7 @@ struct DecodedHdf5Window {
 
 struct CachedHdf5Entry {
     stamp: FileStamp,
+    last_verified_ms: AtomicU64,
     outer_compression: CompressionKind,
     /// Only `Some` for `.h5.zst` / `.hdf5.zst` outer-compressed archives (`0` OS handles held!).
     zstd_memory_image: Option<Arc<Vec<u8>>>,
@@ -673,13 +686,35 @@ impl Hdf5Engine {
         }
     }
 
-    fn load_or_refresh(&self, path: &Path) -> QpeekResult<Arc<CachedHdf5Entry>> {
+    fn load_or_refresh(
+        &self,
+        path: &Path,
+        force_stamp_check: bool,
+    ) -> QpeekResult<Arc<CachedHdf5Entry>> {
         init_hdf5_runtime()?;
+        let now_ms = monotonic_ms();
+
+        if !force_stamp_check {
+            if let Ok(mut st) = self.state.lock() {
+                if let Some(existing) = st.entries.get(path).cloned() {
+                    if now_ms.saturating_sub(existing.last_verified_ms.load(Ordering::Relaxed))
+                        < STAMP_FRESHNESS_MS
+                    {
+                        st.order.retain(|k| k != path);
+                        st.order.push_back(path.to_path_buf());
+                        global_cache_touch(FileFormat::Hdf5, path);
+                        return Ok(existing);
+                    }
+                }
+            }
+        }
+
         let current_stamp = FileStamp::capture(path)?;
 
         if let Ok(mut st) = self.state.lock() {
             if let Some(existing) = st.entries.get(path).cloned() {
                 if existing.stamp == current_stamp {
+                    existing.last_verified_ms.store(now_ms, Ordering::Relaxed);
                     st.order.retain(|k| k != path);
                     st.order.push_back(path.to_path_buf());
                     global_cache_touch(FileFormat::Hdf5, path);
@@ -710,10 +745,11 @@ impl Hdf5Engine {
 
         let entry = Arc::new(CachedHdf5Entry {
             stamp: current_stamp,
+            last_verified_ms: AtomicU64::new(now_ms),
             outer_compression: outer_comp,
             zstd_memory_image,
             metas: Mutex::new(HashMap::new()),
-            hot_windows: Mutex::new(VecDeque::with_capacity(2)),
+            hot_windows: Mutex::new(VecDeque::with_capacity(MAX_HOT_WINDOWS_PER_FILE)),
         });
 
         let incoming = entry.approx_ram_bytes();
@@ -748,7 +784,7 @@ impl DataSource for Hdf5Engine {
 
     fn inspect_file_tree(&self, path: &Path) -> QpeekResult<(FileStamp, Vec<TreeNode>)> {
         sync(|| {
-            let entry = self.load_or_refresh(path)?;
+            let entry = self.load_or_refresh(path, true)?;
             let file = entry.open_file(path)?;
             let root_group = file
                 .as_group()
@@ -773,7 +809,7 @@ impl DataSource for Hdf5Engine {
     fn inspect_group_children(&self, address: &DatasetAddress) -> QpeekResult<Vec<TreeNode>> {
         sync(|| {
             let path = &address.file_path;
-            let entry = self.load_or_refresh(path)?;
+            let entry = self.load_or_refresh(path, true)?;
             let file = entry.open_file(path)?;
             let grp = open_group_by_path(&file, &address.internal_path)?;
 
@@ -801,7 +837,7 @@ impl DataSource for Hdf5Engine {
     fn inspect_dataset_meta(&self, address: &DatasetAddress) -> QpeekResult<DatasetMeta> {
         sync(|| {
             let path = &address.file_path;
-            let entry = self.load_or_refresh(path)?;
+            let entry = self.load_or_refresh(path, true)?;
             let cache_key = (address.internal_path.clone(), address.slice_3d);
 
             if let Ok(guard) = entry.metas.lock() {
@@ -978,7 +1014,7 @@ impl DataSource for Hdf5Engine {
     fn read_table_slice(&self, req: &SliceRequest) -> QpeekResult<TableSlice> {
         sync(|| {
             let path = &req.address.file_path;
-            let entry = self.load_or_refresh(path)?;
+            let entry = self.load_or_refresh(path, false)?;
 
             // 1. Check 4,096-row decoded hot window cache first (0 file opens, 0 chunk re-decompressions!)
             if req.row_limit > 0 {
@@ -1108,8 +1144,20 @@ impl DataSource for Hdf5Engine {
 
                     if approx_bytes <= MAX_HOT_WINDOW_BYTES {
                         if let Ok(mut guard) = entry.hot_windows.lock() {
-                            if guard.len() >= 2 {
-                                guard.pop_front();
+                            guard.retain(|w| {
+                                !(w.internal_path == req.address.internal_path
+                                    && w.slice_3d == req.address.slice_3d
+                                    && w.window_start == win_start)
+                            });
+                            let mut cur_bytes: usize = guard.iter().map(|w| w.approx_bytes).sum();
+                            while !guard.is_empty()
+                                && (guard.len() >= MAX_HOT_WINDOWS_PER_FILE
+                                    || cur_bytes.saturating_add(approx_bytes)
+                                        > MAX_HOT_WINDOW_BYTES)
+                            {
+                                if let Some(evicted) = guard.pop_front() {
+                                    cur_bytes = cur_bytes.saturating_sub(evicted.approx_bytes);
+                                }
                             }
                             guard.push_back(DecodedHdf5Window {
                                 internal_path: req.address.internal_path.clone(),
@@ -1165,7 +1213,7 @@ impl DataSource for Hdf5Engine {
     fn read_chart_series(&self, req: &ChartSeriesRequest) -> QpeekResult<ChartDataResult> {
         sync(|| {
             let path = &req.address.file_path;
-            let entry = self.load_or_refresh(path)?;
+            let entry = self.load_or_refresh(path, true)?;
 
             // Reuse cached column names if already inspected (avoids redundant 32-row timestamp reads!)
             let cached_col_names: Option<Vec<String>> = entry.metas.lock().ok().and_then(|g| {
@@ -1884,5 +1932,75 @@ mod tests {
             formatted.text
         );
         assert_eq!(formatted.text.matches(':').count(), 3);
+    }
+
+    #[test]
+    fn hot_window_cache_retains_eight_windows_without_thrashing() {
+        init_hdf5_runtime().expect("init hdf5");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("many_windows.h5");
+
+        let rows = 40_960usize; // 10 × 4,096-row windows
+        let cols = 4usize;
+        let mut matrix = Array2::<f64>::zeros((rows, cols));
+        for r in 0..rows {
+            for c in 0..cols {
+                matrix[[r, c]] = (r * 10 + c) as f64;
+            }
+        }
+        {
+            let file = hdf5_metno::File::create(&path).expect("create h5");
+            file.new_dataset_builder()
+                .chunk([512, cols])
+                .deflate(3)
+                .with_data(&matrix)
+                .create("data")
+                .expect("create chunked ds");
+        }
+
+        let engine = Hdf5Engine::new();
+        let addr = DatasetAddress::new(&path, FileFormat::Hdf5, "/data");
+
+        // Read 8 distinct 4,096-row windows (0..8) and verify all 8 stay resident in `hot_windows`
+        for w in 0..MAX_HOT_WINDOWS_PER_FILE {
+            let slice = engine
+                .read_table_slice(&SliceRequest {
+                    address: addr.clone(),
+                    row_offset: w * HOT_WINDOW_ROWS + 512,
+                    row_limit: 512,
+                    col_indices: None,
+                })
+                .expect("read window slice");
+            assert_eq!(slice.row_count, 512);
+            let expected = ((w * HOT_WINDOW_ROWS + 512) * 10 + 2) as f64;
+            assert_eq!(slice.columns[2].cell_at(0), CellRef::Float64(expected));
+        }
+
+        {
+            let entry = engine.load_or_refresh(&path, false).expect("cached entry");
+            let guard = entry.hot_windows.lock().expect("lock hot_windows");
+            assert_eq!(guard.len(), MAX_HOT_WINDOWS_PER_FILE);
+        }
+
+        // Reading a 9th window evicts only the oldest (window 0) and keeps len capped at 8
+        let s9 = engine
+            .read_table_slice(&SliceRequest {
+                address: addr,
+                row_offset: 9 * HOT_WINDOW_ROWS,
+                row_limit: 512,
+                col_indices: None,
+            })
+            .expect("read 9th window");
+        assert_eq!(
+            s9.columns[0].cell_at(0),
+            CellRef::Float64((9 * HOT_WINDOW_ROWS * 10) as f64)
+        );
+        {
+            let entry = engine.load_or_refresh(&path, false).expect("cached entry");
+            let guard = entry.hot_windows.lock().expect("lock hot_windows");
+            assert_eq!(guard.len(), MAX_HOT_WINDOWS_PER_FILE);
+            assert!(guard.iter().all(|w| w.window_start != 0));
+            assert!(guard.iter().any(|w| w.window_start == 9 * HOT_WINDOW_ROWS));
+        }
     }
 }
